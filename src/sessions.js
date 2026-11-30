@@ -21,7 +21,6 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  Browsers,
   makeCacheableSignalKeyStore,
   isJidBroadcast,
   jidNormalizedUser
@@ -314,6 +313,7 @@ function sessionInfo(key) {
     profile: s.profile || null,
     qrDataUrl: s.qrDataUrl || null,
     pairingCode: s.pairingCode || null,
+    lastError: s.lastError || null,
     connectedAt: s.connectedAt || null,
     historySync: s.historySync || null,
     attempts: s.retryCount || 0
@@ -843,7 +843,8 @@ async function startSession(clientId, stationId, agent, options = {}) {
   if (existing?.socket) {
     try { existing.socket.end(undefined); } catch (_) {}
   }
-  const carriedAttempts = existing?.retryCount || 0;
+  // A reconexão automática mantém o backoff; uma ação manual deve iniciar do zero.
+  const carriedAttempts = options.reconnect ? (existing?.retryCount || 0) : 0;
 
   const authDir = authDirFor(cid, sid);
   ensureDir(authDir);
@@ -867,7 +868,7 @@ async function startSession(clientId, stationId, agent, options = {}) {
     },
     printQRInTerminal: false,
     generateHighQualityLinkPreview: false,
-    browser: Browsers.macOS('Desktop'),
+    browser: ['Império Digital', 'Chrome', '124.0'],
     syncFullHistory: true,
     emitOwnEvents: true
   });
@@ -881,6 +882,7 @@ async function startSession(clientId, stationId, agent, options = {}) {
     profile: null,
     qrDataUrl: null,
     pairingCode: null,
+    lastError: null,
     connectedAt: null,
     historySync: existing?.historySync || { state: 'waiting', processed: 0, total: null },
     retryCount: carriedAttempts,
@@ -905,6 +907,7 @@ async function startSession(clientId, stationId, agent, options = {}) {
       const dataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
       session.qrDataUrl = dataUrl;
       session.pairingCode = null;
+      session.lastError = null;
       emit(key, 'qr', { qrDataUrl: dataUrl });
     }
 
@@ -912,6 +915,7 @@ async function startSession(clientId, stationId, agent, options = {}) {
       session.status = 'connected';
       session.qrDataUrl = null;
       session.pairingCode = null;
+      session.lastError = null;
       session.connectedAt = new Date().toISOString();
       session.retryCount = 0;
 
@@ -954,6 +958,10 @@ async function startSession(clientId, stationId, agent, options = {}) {
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
+      const disconnectMessage = lastDisconnect?.error?.output?.payload?.message
+        || lastDisconnect?.error?.message
+        || (statusCode ? `Conexão encerrada (código ${statusCode}).` : 'A conexão foi encerrada antes de gerar o QR Code.');
+      session.lastError = String(disconnectMessage).replace(/[\r\n]+/g, ' ').slice(0, 180);
       session.qrDataUrl = null;
       session.pairingCode = null;
 
@@ -1146,7 +1154,7 @@ function scheduleReconnect(session, statusCode) {
   console.log(`[sessions] reconectando ${key} em ${delay}ms (tentativa ${session.retryCount}/${max}).`);
   session.timer = setTimeout(() => {
     if (sessions.has(key) && sessions.get(key).status === 'disconnected') {
-      startSession(session.clientId, session.stationId, session.agent, {}).catch(() => {});
+      startSession(session.clientId, session.stationId, session.agent, { reconnect: true }).catch(() => {});
     }
   }, delay);
 }
