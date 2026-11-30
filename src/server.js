@@ -41,7 +41,10 @@ app.use((req, res, next) => {
     'http://localhost:3001'
   ].filter(Boolean);
   const origin = req.headers.origin;
-  if (!origin || allowed.some((a) => origin.startsWith(a))) {
+  const originAllowed = allowed.some((candidate) => {
+    try { return new URL(candidate).origin === origin; } catch (_) { return false; }
+  });
+  if (!origin || originAllowed) {
     res.setHeader('Access-Control-Allow-Origin', origin || '*');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');

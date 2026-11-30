@@ -8,9 +8,11 @@ services:
     # O health check aponta para a rota pública /health (sem necessidade de segredo).
     healthCheckPath: /health
     envVars:
-      # Node.js 22 LTS (também fixado em .node-version).
+      # Node.js 22 LTS (também fixado em .node-version). A versão precisa
+      # satisfazer as engines transitivas (ex.: eslint-visitor-keys exige
+      # ^22.13.0), senão o build quebra com "Exited with status 1".
       - key: NODE_VERSION
-        value: 22.11.0
+        value: 22.23.5
       # Render injeta a PORT automaticamente; o servidor escuta em 0.0.0.0.
       - key: BAILEYS_SERVER_SECRET
         generateValue: true
