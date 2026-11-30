@@ -14,9 +14,51 @@ O Baileys conecta ao WhatsApp via protocolo de sessão (igual ao WhatsApp Web), 
 ## Requisitos
 
 - Node.js ≥ 20
-- Servidor com disco persistente (NÃO funciona em Vercel/serverless — precisa de VPS, Railway, Render, Fly.io, etc.)
+- Servidor com disco persistente (NÃO funciona em Vercel/serverless)
 
-## Instalação
+---
+
+## 🚀 Deploy no Render (gratuito)
+
+### 1. Criar o serviço
+
+1. Acesse [render.com](https://render.com) → **New** → **Web Service**
+2. Conecte o repositório **`imperiofarmserve`**
+3. O Render detecta o `render.yaml` automaticamente — clique em **Apply**
+
+### 2. Configurar variáveis de ambiente
+
+No painel do serviço criado → **Environment**:
+
+| Variável | Valor |
+|---|---|
+| `BAILEYS_SERVER_SECRET` | gere uma chave longa (ex: `openssl rand -base64 32`) |
+| `PORT` | `10000` |
+| `APP_BASE_URL` | `https://imperiodigitalfarm.vercel.app` |
+| `SESSIONS_DIR` | `/var/data/sessions` |
+
+### 3. Copiar a URL pública
+
+Após o deploy, copie a URL do serviço (ex: `https://imperiofarm-baileys.onrender.com`).
+
+### 4. Configurar na Vercel
+
+No painel da Vercel → projeto `imperiodigitalfarm` → **Settings → Environment Variables**:
+
+| Variável | Valor |
+|---|---|
+| `BAILEYS_SERVER_URL` | URL do passo 3 |
+| `BAILEYS_SERVER_SECRET` | **a mesma chave do passo 2** |
+
+Clique em **Redeploy**.
+
+### Keep-alive automático
+
+O servidor faz ping em si mesmo a cada 10 minutos usando `RENDER_EXTERNAL_URL` (definida automaticamente pelo Render), evitando que o serviço durma no plano gratuito.
+
+---
+
+## Instalação local
 
 ```bash
 npm install
@@ -25,9 +67,7 @@ cp .env.example .env
 node src/server.js
 ```
 
-## Deploy recomendado
-
-Use PM2 para manter o servidor rodando:
+## Deploy com PM2 (VPS)
 
 ```bash
 npm install -g pm2
@@ -41,7 +81,7 @@ pm2 startup
 | Variável | Obrigatória | Descrição |
 |---|---|---|
 | `BAILEYS_SERVER_SECRET` | ✅ | Chave secreta compartilhada com o backend Vercel |
-| `PORT` | | Porta HTTP (padrão: 3001) |
+| `PORT` | | Porta HTTP (padrão: 3001 local, 10000 no Render) |
 | `SESSIONS_DIR` | | Pasta de sessões (padrão: ./sessions) |
 | `APP_BASE_URL` | | URL do frontend Vercel (para CORS) |
 
@@ -61,15 +101,11 @@ Todas as rotas exigem `Authorization: Bearer <BAILEYS_SERVER_SECRET>`.
 
 ## Eventos SSE
 
-Conecte-se a `GET /api/sessions/:id/events` para receber eventos em tempo real:
-
 | Evento | Payload |
 |---|---|
 | `status` | `{ stationId, status, profile, ... }` |
-| `qr` | `{ qrDataUrl }` — novo QR Code disponível |
-| `pairing_code` | `{ pairingCode }` — código de pareamento gerado |
+| `qr` | `{ qrDataUrl }` |
+| `pairing_code` | `{ pairingCode }` |
 | `connected` | `{ status, profile, connectedAt }` |
 | `disconnected` | `{ status, reason }` |
 | `message` | `{ id, stationId, direction, remoteJid, contact, text, timestamp }` |
-| `message:inbound` | Igual a `message` para mensagens recebidas |
-| `message:outbound` | Igual a `message` para mensagens enviadas |

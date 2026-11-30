@@ -66,4 +66,15 @@ app.listen(PORT, async () => {
   } catch (err) {
     console.error('[server] Erro ao restaurar sessões:', err.message);
   }
+
+  // Keep-alive: faz ping em si mesmo a cada 10 minutos para não dormir no Render free tier.
+  const selfUrl = process.env.RENDER_EXTERNAL_URL;
+  if (selfUrl) {
+    setInterval(() => {
+      fetch(`${selfUrl}/api/health`)
+        .then(() => console.log('[keep-alive] ping ok'))
+        .catch(() => {});
+    }, 10 * 60 * 1000);
+    console.log(`[keep-alive] Ativo — ping a cada 10 min em ${selfUrl}`);
+  }
 });

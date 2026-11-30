@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: imperiofarm-baileys
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node src/server.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: PORT
+        value: 10000
+      - key: BAILEYS_SERVER_SECRET
+        generateValue: true
+      - key: APP_BASE_URL
+        value: https://imperiodigitalfarm.vercel.app
+      - key: SESSIONS_DIR
+        value: /var/data/sessions
+    disk:
+      name: sessions-data
+      mountPath: /var/data
+      sizeGB: 1
