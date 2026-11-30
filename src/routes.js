@@ -11,8 +11,12 @@
  *
  * Rotas:
  *   GET  /health                — liveness/readiness (público, sem segredo)
+ *   GET  /stations              — funcionários/estações registrados
  *   GET  /sessions              — lista todas as sessões ativas
  *   GET  /sessions/:id          — info de uma sessão
+ *   GET  /sessions/:id/chats    — conversas de uma estação
+ *   GET  /sessions/:id/messages — histórico de uma conversa (?jid=)
+ *   POST /sessions/:id/register — registra o funcionário/estação sem conectar
  *   POST /sessions/:id/start    — inicia/restaura sessão { agent, phoneNumber? }
  *   POST /sessions/:id/logout   — desconecta e apaga credenciais
  *   POST /sessions/:id/send     — envia mensagem { to, text }
@@ -27,6 +31,9 @@ const {
   sendText,
   sessionInfo,
   allSessions,
+  listStations,
+  getChats,
+  getMessages,
   subscribe,
   saveSessionMeta
 } = require('./sessions');
@@ -102,6 +109,59 @@ router.get('/sessions/:id', (req, res) => {
     const info = sessionInfo(clientId, req.params.id);
     if (!info) return res.status(404).json({ error: 'Sessão não encontrada.' });
     res.json({ session: info });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----- Lista de funcionários/estações (inclui as ainda não conectadas) -----
+router.get('/stations', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  try {
+    res.json({ stations: await listStations(clientId) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----- Conversas de uma estação -----
+router.get('/sessions/:id/chats', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  try {
+    const limit = Math.max(1, Math.min(200, Number(req.query?.limit) || 100));
+    res.json({ chats: await getChats(clientId, req.params.id, limit) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----- Histórico de mensagens de uma conversa -----
+router.get('/sessions/:id/messages', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  const jid = String(req.query?.jid || '');
+  if (!jid) return res.status(400).json({ error: 'O campo jid é obrigatório.' });
+  try {
+    const limit = Math.max(1, Math.min(200, Number(req.query?.limit) || 100));
+    res.json({ messages: await getMessages(clientId, req.params.id, jid, limit) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----- Registrar funcionário/estação (sem conectar ainda) -----
+router.post('/sessions/:id/register', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  const { agent } = req.body || {};
+  if (!agent || typeof agent !== 'string' || !agent.trim()) {
+    return res.status(400).json({ error: 'O campo agent é obrigatório.' });
+  }
+  try {
+    await saveSessionMeta(clientId, req.params.id, agent.trim());
+    res.status(201).json({ ok: true, stationId: req.params.id, agent: agent.trim() });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

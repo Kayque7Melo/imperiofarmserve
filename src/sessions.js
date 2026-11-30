@@ -49,6 +49,13 @@ function useDb() {
 const sessions = new Map();
 // Map: sessionKey → Set<fn(eventName, payload)>
 const listeners = new Map();
+// Registro em memória de funcionários (estação + agente), para exibição imediata
+// mesmo antes de a sessão conectar ou após um reinício sem banco.
+const stationMeta = new Map();
+// Fallback em memória do histórico de mensagens (quando não há banco).
+// Map: `${clientId}::${stationId}::${jid}` → [evento, ...] (mais recentes primeiro)
+const memoryMessages = new Map();
+const MEMORY_MESSAGES_PER_CHAT = 500;
 
 function emit(key, eventName, payload) {
   const fns = listeners.get(key);
@@ -93,6 +100,134 @@ function allSessions(clientId) {
   return infos;
 }
 
+/** Registra/atualiza um funcionário (estação + agente) em memória. */
+function rememberStation(clientId, stationId, agent) {
+  if (!agent) return;
+  stationMeta.set(sessionKey(clientId, stationId), { clientId, stationId, agent });
+}
+
+// ── histórico de mensagens (banco com fallback em memória) ───────────────────
+
+function memorySaveMessage(event) {
+  const key = `${event.clientId}::${event.stationId}::${event.remoteJid}`;
+  const list = memoryMessages.get(key) || [];
+  list.unshift(event);
+  if (list.length > MEMORY_MESSAGES_PER_CHAT) list.length = MEMORY_MESSAGES_PER_CHAT;
+  memoryMessages.set(key, list);
+}
+
+function memoryChats(clientId, stationId, limit) {
+  const prefix = `${clientId}::${stationId}::`;
+  const chats = [];
+  for (const [key, list] of memoryMessages) {
+    if (!key.startsWith(prefix) || !list.length) continue;
+    const last = list[0];
+    chats.push({
+      jid: key.slice(prefix.length),
+      lastMessage: last.text,
+      lastDirection: last.direction,
+      contactName: last.contactName || null,
+      lastMessageAt: last.timestamp
+    });
+  }
+  return chats
+    .sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0))
+    .slice(0, limit);
+}
+
+/** Persiste uma mensagem: sempre em memória e, quando há banco, também nele. */
+function persistMessage(event) {
+  // Cópia enxuta (sem o objeto bruto do Baileys) para o histórico.
+  const clean = {
+    id: event.id,
+    clientId: event.clientId,
+    stationId: event.stationId,
+    direction: event.direction,
+    remoteJid: event.remoteJid,
+    contact: event.contact,
+    contactName: event.contactName || null,
+    text: event.text,
+    messageType: event.messageType,
+    timestamp: event.timestamp
+  };
+  memorySaveMessage(clean);
+  if (useDb()) {
+    db.saveMessage({
+      clientId: clean.clientId,
+      stationId: clean.stationId,
+      jid: clean.remoteJid,
+      messageId: clean.id,
+      direction: clean.direction,
+      sender: clean.direction === 'inbound' ? clean.contact : null,
+      contactName: clean.contactName,
+      text: clean.text,
+      messageType: clean.messageType,
+      timestamp: clean.timestamp
+    }).catch((err) => console.error('[sessions] falha ao salvar mensagem:', err.message));
+  }
+}
+
+/** Conversas de uma estação (mais recentes primeiro). */
+async function getChats(clientId, stationId, limit = 100) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  if (useDb()) {
+    try {
+      return await db.listChats(cid, sid, limit);
+    } catch (err) {
+      console.error('[sessions] listChats (banco):', err.message);
+    }
+  }
+  return memoryChats(cid, sid, limit);
+}
+
+/** Histórico de mensagens de uma conversa (mais recentes primeiro). */
+async function getMessages(clientId, stationId, jid, limit = 100) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  if (useDb()) {
+    try {
+      return await db.listMessages(cid, sid, jid, limit);
+    } catch (err) {
+      console.error('[sessions] listMessages (banco):', err.message);
+    }
+  }
+  return (memoryMessages.get(`${cid}::${sid}::${jid}`) || []).slice(0, limit);
+}
+
+/** Lista funcionários/estações do cliente: ativos + registrados em memória/banco. */
+async function listStations(clientId) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const byId = new Map();
+
+  for (const info of allSessions(cid)) byId.set(info.stationId, { ...info });
+
+  for (const [key, meta] of stationMeta) {
+    const parsed = parseSessionKey(key);
+    if (parsed.clientId !== cid) continue;
+    const existing = byId.get(parsed.stationId);
+    if (!existing) {
+      byId.set(parsed.stationId, { stationId: parsed.stationId, agent: meta.agent, status: 'disconnected' });
+    } else if (!existing.agent) {
+      existing.agent = meta.agent;
+    }
+  }
+
+  if (useDb()) {
+    try {
+      for (const row of await db.listStations(cid)) {
+        const existing = byId.get(row.stationId);
+        if (!existing) byId.set(row.stationId, row);
+        else if (!existing.agent) existing.agent = row.agent;
+      }
+    } catch (err) {
+      console.error('[sessions] listStations (banco):', err.message);
+    }
+  }
+
+  return Array.from(byId.values());
+}
+
 /**
  * Inicia ou restaura a sessão de um par (clientId, stationId).
  */
@@ -101,8 +236,18 @@ async function startSession(clientId, stationId, agent, options = {}) {
   const sid = sanitizeId(stationId, 'stationId');
   const key = sessionKey(cid, sid);
 
+  rememberStation(cid, sid, agent);
+
   const existing = sessions.get(key);
-  if (existing && (existing.status === 'connected' || existing.status === 'connecting')) {
+  if (existing && existing.status === 'connected') {
+    // Já conectado — nada a fazer.
+    return sessionInfo(key);
+  }
+  if (existing && existing.status === 'connecting' && !options.phoneNumber) {
+    // Já está exibindo QR: reaproveita a sessão e reemite o QR/código para quem
+    // acabou de abrir o painel (pode ter perdido o evento anterior).
+    if (existing.qrDataUrl) emit(key, 'qr', { qrDataUrl: existing.qrDataUrl });
+    if (existing.pairingCode) emit(key, 'pairing_code', { pairingCode: existing.pairingCode });
     return sessionInfo(key);
   }
   if (existing?.timer) clearTimeout(existing.timer);
@@ -231,15 +376,17 @@ async function startSession(clientId, stationId, agent, options = {}) {
   });
 
   // --- Código de pareamento ---
+  // requestPairingCode envia um IQ pelo websocket, então é preciso aguardar a
+  // conexão abrir. Um pequeno atraso evita o erro "Connection Closed" quando o
+  // socket ainda está negotiationando.
   if (options.phoneNumber && !sock.authState.creds.registered) {
     const phone = String(options.phoneNumber).replace(/\D/g, '');
-    try {
-      const code = await sock.requestPairingCode(phone);
-      session.pairingCode = code;
-      emit(key, 'pairing_code', { pairingCode: code });
-    } catch (err) {
-      emit(key, 'error', { message: err.message });
-    }
+    setTimeout(() => {
+      sock.requestPairingCode(phone).then((code) => {
+        session.pairingCode = code;
+        emit(key, 'pairing_code', { pairingCode: code });
+      }).catch((err) => emit(key, 'error', { message: err.message }));
+    }, 2500);
   }
 
   // --- Mensagens recebidas ---
@@ -265,6 +412,7 @@ async function startSession(clientId, stationId, agent, options = {}) {
         direction: 'inbound',
         remoteJid: msg.key.remoteJid,
         contact: msg.key.remoteJid.split('@')[0],
+        contactName: msg.pushName || null,
         text,
         messageType: Object.keys(msg.message)[0],
         timestamp: msg.messageTimestamp
@@ -273,6 +421,7 @@ async function startSession(clientId, stationId, agent, options = {}) {
         raw: msg
       };
 
+      persistMessage(event);
       emit(key, 'message', event);
       emit(key, 'message:inbound', event);
     }
@@ -352,9 +501,12 @@ async function sendText(clientId, stationId, to, text) {
     direction: 'outbound',
     remoteJid: jid,
     contact: String(to).replace(/\D/g, ''),
+    contactName: null,
     text,
+    messageType: 'conversation',
     timestamp: new Date().toISOString()
   };
+  persistMessage(event);
   emit(key, 'message', event);
   emit(key, 'message:outbound', event);
   return event;
@@ -367,6 +519,7 @@ async function sendText(clientId, stationId, to, text) {
 async function saveSessionMeta(clientId, stationId, agent) {
   const cid = sanitizeId(clientId, 'clientId');
   const sid = sanitizeId(stationId, 'stationId');
+  rememberStation(cid, sid, agent);
   if (useDb()) {
     await db.upsertMeta({ clientId: cid, stationId: sid, agent });
     return;
@@ -453,6 +606,9 @@ module.exports = {
   sendText,
   sessionInfo: (clientId, stationId) => sessionInfo(sessionKey(sanitizeId(clientId, 'clientId'), sanitizeId(stationId, 'stationId'))),
   allSessions,
+  listStations,
+  getChats,
+  getMessages,
   subscribe,
   restoreAllSessions,
   saveSessionMeta,

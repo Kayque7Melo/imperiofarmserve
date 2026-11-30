@@ -23,6 +23,7 @@ const { initAuthCreds, BufferJSON } = require('@whiskeysockets/baileys');
 
 const SESSIONS_TABLE = 'baileys_sessions';
 const KEYS_TABLE = 'baileys_auth_keys';
+const MESSAGES_TABLE = 'baileys_messages';
 
 let pool = null;
 let dbReady = false;
@@ -98,6 +99,24 @@ CREATE TABLE IF NOT EXISTS ${KEYS_TABLE} (
 
 CREATE INDEX IF NOT EXISTS ${KEYS_TABLE}_session_idx
   ON ${KEYS_TABLE} (client_id, station_id);
+
+CREATE TABLE IF NOT EXISTS ${MESSAGES_TABLE} (
+  client_id     TEXT        NOT NULL,
+  station_id    TEXT        NOT NULL,
+  jid           TEXT        NOT NULL,
+  message_id    TEXT        NOT NULL,
+  direction     TEXT        NOT NULL,
+  sender        TEXT,
+  contact_name  TEXT,
+  text          TEXT,
+  message_type  TEXT,
+  timestamp     TIMESTAMPTZ,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (client_id, station_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS ${MESSAGES_TABLE}_chat_idx
+  ON ${MESSAGES_TABLE} (client_id, station_id, jid, timestamp DESC);
 `;
 
 /**
@@ -279,7 +298,96 @@ async function listStoredSessions() {
 
 async function deleteSession(clientId, stationId) {
   await query(`DELETE FROM ${KEYS_TABLE} WHERE client_id = $1 AND station_id = $2`, [clientId, stationId]);
+  await query(`DELETE FROM ${MESSAGES_TABLE} WHERE client_id = $1 AND station_id = $2`, [clientId, stationId]);
   await query(`DELETE FROM ${SESSIONS_TABLE} WHERE client_id = $1 AND station_id = $2`, [clientId, stationId]);
+}
+
+// ── histórico de mensagens / lista de conversas ──────────────────────────────
+
+/** Grava uma mensagem (inbound/outbound). Idempotente por (client, station, id). */
+async function saveMessage(msg) {
+  const {
+    clientId, stationId, jid, messageId, direction,
+    sender, contactName, text, messageType, timestamp
+  } = msg;
+  await query(
+    `INSERT INTO ${MESSAGES_TABLE}
+       (client_id, station_id, jid, message_id, direction, sender, contact_name, text, message_type, timestamp)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+     ON CONFLICT (client_id, station_id, message_id) DO NOTHING`,
+    [
+      clientId, stationId, jid, messageId, direction,
+      sender ?? null, contactName ?? null, text ?? null, messageType ?? null,
+      timestamp ? new Date(timestamp) : new Date()
+    ]
+  );
+}
+
+/** Lista as conversas de uma estação (última mensagem por jid), mais recentes primeiro. */
+async function listChats(clientId, stationId, limit = 100) {
+  const { rows } = await query(
+    `SELECT DISTINCT ON (jid) jid, direction, contact_name, text, timestamp
+       FROM ${MESSAGES_TABLE}
+      WHERE client_id = $1 AND station_id = $2
+      ORDER BY jid, timestamp DESC`,
+    [clientId, stationId]
+  );
+  return rows
+    .map((r) => ({
+      jid: r.jid,
+      lastMessage: r.text,
+      lastDirection: r.direction,
+      contactName: r.contact_name,
+      lastMessageAt: r.timestamp
+    }))
+    .sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0))
+    .slice(0, limit);
+}
+
+/** Histórico de uma conversa, mais recentes primeiro. */
+async function listMessages(clientId, stationId, jid, limit = 100) {
+  const { rows } = await query(
+    `SELECT message_id, direction, jid, sender, contact_name, text, message_type, timestamp
+       FROM ${MESSAGES_TABLE}
+      WHERE client_id = $1 AND station_id = $2 AND jid = $3
+      ORDER BY timestamp DESC
+      LIMIT $4`,
+    [clientId, stationId, jid, limit]
+  );
+  return rows.map((r) => ({
+    id: r.message_id,
+    direction: r.direction,
+    remoteJid: r.jid,
+    contact: r.sender,
+    contactName: r.contact_name,
+    text: r.text,
+    messageType: r.message_type,
+    timestamp: r.timestamp
+  }));
+}
+
+// ── estações (funcionários) registradas ──────────────────────────────────────
+
+/** Lista todas as estações do cliente (mesmo as ainda não conectadas). */
+async function listStations(clientId) {
+  const { rows } = await query(
+    `SELECT client_id, station_id, agent, status, phone, "name", picture, connected_at, updated_at
+       FROM ${SESSIONS_TABLE}
+      WHERE client_id = $1
+      ORDER BY updated_at DESC NULLS LAST`,
+    [clientId]
+  );
+  return rows.map((r) => ({
+    clientId: r.client_id,
+    stationId: r.station_id,
+    agent: r.agent,
+    status: r.status || 'disconnected',
+    phone: r.phone,
+    name: r.name,
+    picture: r.picture,
+    connectedAt: r.connected_at,
+    updatedAt: r.updated_at
+  }));
 }
 
 async function closePool() {
@@ -295,5 +403,9 @@ module.exports = {
   getMeta,
   listStoredSessions,
   deleteSession,
+  saveMessage,
+  listChats,
+  listMessages,
+  listStations,
   closePool
 };
