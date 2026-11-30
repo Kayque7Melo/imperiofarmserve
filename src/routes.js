@@ -16,6 +16,8 @@
  *   GET  /sessions/:id          — info de uma sessão
  *   GET  /sessions/:id/chats    — conversas de uma estação
  *   GET  /sessions/:id/messages — histórico de uma conversa (?jid=)
+ *   GET  /sessions/:id/profile  — perfil do contato: foto, nome, número (?jid=)
+ *   POST /sessions/:id/purge    — apaga mensagens já salvas localmente
  *   POST /sessions/:id/register — registra o funcionário/estação sem conectar
  *   POST /sessions/:id/start    — inicia/restaura sessão { agent, phoneNumber? }
  *   POST /sessions/:id/logout   — desconecta e apaga credenciais
@@ -33,7 +35,12 @@ const {
   allSessions,
   listStations,
   getChats,
+  getContacts,
   getMessages,
+  requestOlderHistory,
+  modifyChat,
+  getProfile,
+  purgeMessages,
   subscribe,
   saveSessionMeta
 } = require('./sessions');
@@ -130,8 +137,20 @@ router.get('/sessions/:id/chats', async (req, res) => {
   const clientId = clientIdOf(req, res);
   if (!clientId) return;
   try {
-    const limit = Math.max(1, Math.min(200, Number(req.query?.limit) || 100));
+    const limit = Math.max(1, Math.min(5000, Number(req.query?.limit) || 100));
     res.json({ chats: await getChats(clientId, req.params.id, limit) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----- Agenda sincronizada do WhatsApp (contatos sem conversa também) -----
+router.get('/sessions/:id/contacts', (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  const limit = Math.max(1, Math.min(5000, Number(req.query?.limit) || 2000));
+  try {
+    res.json({ contacts: getContacts(clientId, req.params.id, limit) });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -145,7 +164,61 @@ router.get('/sessions/:id/messages', async (req, res) => {
   if (!jid) return res.status(400).json({ error: 'O campo jid é obrigatório.' });
   try {
     const limit = Math.max(1, Math.min(200, Number(req.query?.limit) || 100));
-    res.json({ messages: await getMessages(clientId, req.params.id, jid, limit) });
+    const before = String(req.query?.before || '') || null;
+    const beforeId = String(req.query?.beforeId || '') || null;
+    res.json({ messages: await getMessages(clientId, req.params.id, jid, limit, before, beforeId) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----- Pedir mensagens anteriores ao WhatsApp (histórico sob demanda) -----
+router.post('/sessions/:id/history', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  const { jid, oldest } = req.body || {};
+  if (!jid || !oldest) return res.status(400).json({ error: 'Os campos jid e oldest são obrigatórios.' });
+  try {
+    res.json(await requestOlderHistory(clientId, req.params.id, jid, oldest));
+  } catch (err) {
+    res.status(err.message.includes('conectada') ? 503 : 400).json({ error: err.message });
+  }
+});
+
+// ----- Ações reais de conversa na conta conectada -----
+router.post('/sessions/:id/chat-action', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  const { jid, action, value } = req.body || {};
+  if (!jid || !action) return res.status(400).json({ error: 'Os campos jid e action são obrigatórios.' });
+  try {
+    res.json(await modifyChat(clientId, req.params.id, jid, action, value));
+  } catch (err) {
+    res.status(err.message.includes('conectada') ? 503 : 400).json({ error: err.message });
+  }
+});
+
+// ----- Perfil de um contato (foto, nome, número) -----
+router.get('/sessions/:id/profile', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  const jid = String(req.query?.jid || '');
+  if (!jid) return res.status(400).json({ error: 'O campo jid é obrigatório.' });
+  try {
+    res.json({ profile: await getProfile(clientId, req.params.id, jid, { force: req.query?.refresh === '1' }) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ----- Purge: remove do servidor/banco as mensagens já salvas no desktop -----
+router.post('/sessions/:id/purge', async (req, res) => {
+  const clientId = clientIdOf(req, res);
+  if (!clientId) return;
+  const { ids, jid, all } = req.body || {};
+  try {
+    const removed = await purgeMessages(clientId, req.params.id, { ids, jid, all });
+    res.json({ ok: true, removed });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

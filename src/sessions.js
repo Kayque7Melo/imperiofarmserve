@@ -21,6 +21,7 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  Browsers,
   makeCacheableSignalKeyStore,
   isJidBroadcast,
   jidNormalizedUser
@@ -55,7 +56,234 @@ const stationMeta = new Map();
 // Fallback em memória do histórico de mensagens (quando não há banco).
 // Map: `${clientId}::${stationId}::${jid}` → [evento, ...] (mais recentes primeiro)
 const memoryMessages = new Map();
-const MEMORY_MESSAGES_PER_CHAT = 500;
+const MEMORY_MESSAGES_PER_CHAT = 5000;
+const messageSeen = new Set();
+const messagePending = new Set();
+const MESSAGE_SEEN_LIMIT = 100000;
+
+// Cache de foto de perfil por contato (evita consultar o WhatsApp repetidamente).
+// Map: `${clientId}::${stationId}::${jid}` → { picture, at }
+const profileCache = new Map();
+const PROFILE_TTL_MS = 60 * 60 * 1000;
+const PROFILE_MISS_TTL_MS = 15 * 1000;
+const contactDirectory = new Map();
+const chatDirectory = new Map();
+const lidToPhone = new Map();
+const phoneToLid = new Map();
+
+function contactKey(clientId, stationId, jid) {
+  return `${clientId}::${stationId}::${jid}`;
+}
+
+function rememberChats(clientId, stationId, chats = []) {
+  for (const chat of chats) {
+    if (!chat?.id) continue;
+    const originalJid = jidNormalizedUser(chat.id);
+    // Baileys 6 retains pnJid/lidJid on history conversations, not on every message key.
+    rememberLidPair(clientId, stationId, chat.lidJid || (originalJid.endsWith('@lid') ? originalJid : ''), chat.pnJid || (phoneJid(originalJid) ? originalJid : ''));
+    const jid = lidToPhone.get(contactKey(clientId, stationId, originalJid)) || originalJid;
+    const key = contactKey(clientId, stationId, jid);
+    const previous = chatDirectory.get(key) || { jid };
+    const isGroup = jid.endsWith('@g.us');
+    const muteRaw = chat.muteEndTime?.toNumber?.() ?? chat.muteEndTime;
+    chatDirectory.set(key, {
+      ...previous,
+      jid,
+      name: isGroup
+        ? (chat.subject || chat.name || previous.name || null)
+        : (cleanContactName(chat.name || chat.pushName, phoneJid(jid)) || previous.name || null),
+      isGroup,
+      archived: chat.archived == null ? previous.archived : Boolean(chat.archived),
+      unreadCount: Number.isFinite(Number(chat.unreadCount)) ? Number(chat.unreadCount) : (previous.unreadCount || 0),
+      muteEndTime: chat.muteEndTime == null ? (previous.muteEndTime || null) : (Number.isFinite(Number(muteRaw)) ? Number(muteRaw) : null),
+      participants: Array.isArray(chat.participants) ? chat.participants.length : (previous.participants || 0),
+      lastMessageAt: chat.conversationTimestamp
+        ? new Date(Number(chat.conversationTimestamp) * 1000).toISOString()
+        : (previous.lastMessageAt || null)
+    });
+  }
+}
+
+function publicChat(clientId, stationId, jid, values = {}) {
+  jid = lidToPhone.get(contactKey(clientId, stationId, jid)) || jid;
+  const directory = chatDirectory.get(contactKey(clientId, stationId, jid)) || {};
+  const contact = contactDirectory.get(contactKey(clientId, stationId, jid)) || {};
+  const isGroup = jid.endsWith('@g.us') || Boolean(directory.isGroup);
+  return {
+    ...values,
+    jid,
+    contactName: isGroup ? (directory.name || values.groupName || null) : (values.contactName || directory.name || contact.name || null),
+    number: isGroup ? null : (values.number || phoneJid(lidToPhone.get(contactKey(clientId, stationId, jid)) || jid) || null),
+    picture: values.picture || contact.picture || null,
+    isGroup,
+    archived: values.archived == null ? Boolean(directory.archived) : Boolean(values.archived),
+    unreadCount: values.unreadCount == null ? (directory.unreadCount || 0) : Number(values.unreadCount),
+    muteEndTime: values.muteEndTime == null ? (directory.muteEndTime || null) : values.muteEndTime,
+    participants: directory.participants || 0
+  };
+}
+
+function phoneJid(jid) {
+  if (!jid) return '';
+  const [user, server] = String(jid).split('@');
+  if (!['s.whatsapp.net', 'c.us'].includes(server)) return '';
+  return (user || '').split(':')[0].replace(/\D/g, '');
+}
+
+function phoneNumberValue(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (raw.includes('@')) return phoneJid(raw);
+  const digits = raw.replace(/\D/g, '');
+  return digits.length >= 8 && digits.length <= 15 ? digits : '';
+}
+
+function normalizePhoneJid(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (raw.includes('@')) {
+    const jid = jidNormalizedUser(raw);
+    return phoneJid(jid) ? jid : '';
+  }
+  const digits = raw.replace(/\D/g, '');
+  return digits.length >= 8 && digits.length <= 15 ? `${digits}@s.whatsapp.net` : '';
+}
+
+function cleanContactName(value, number = '') {
+  const name = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!name || /^[-–—.]$/.test(name) || /^(contato sem nome|unknown|undefined|null)$/i.test(name)) return null;
+  const digits = name.replace(/\D/g, '');
+  if (digits && (digits === String(number || '').replace(/\D/g, '') || (!/\s/.test(name) && digits.length >= 8 && digits.length <= 15))) return null;
+  return name;
+}
+
+function rememberLidPair(clientId, stationId, lid, jid) {
+  if (!lid || !jid) return;
+  const lidValue = String(lid).trim();
+  const phoneValue = String(jid).trim();
+  const lidJid = lidValue.includes('@') ? jidNormalizedUser(lidValue) : `${lidValue.replace(/\D/g, '')}@lid`;
+  const phone = normalizePhoneJid(phoneValue);
+  if (lidJid.endsWith('@lid') && phoneJid(phone).length >= 8) {
+    const key = contactKey(clientId, stationId, lidJid);
+    const previous = lidToPhone.get(key);
+    if (previous && previous !== phone) phoneToLid.delete(contactKey(clientId, stationId, previous));
+    lidToPhone.set(key, phone);
+    phoneToLid.set(contactKey(clientId, stationId, phone), lidJid);
+    profileCache.delete(contactKey(clientId, stationId, lidJid));
+    if (previous !== phone) migrateLidConversation(clientId, stationId, lidJid, phone);
+  }
+}
+
+function migrateLidConversation(clientId, stationId, lidJid, phoneJidValue) {
+  const fromKey = `${clientId}::${stationId}::${lidJid}`;
+  const toKey = `${clientId}::${stationId}::${phoneJidValue}`;
+  const oldMessages = memoryMessages.get(fromKey);
+  if (oldMessages?.length) {
+    const merged = new Map((memoryMessages.get(toKey) || []).map((message) => [message.id, message]));
+    for (const message of oldMessages) merged.set(message.id, { ...message, remoteJid: phoneJidValue });
+    memoryMessages.set(toKey, Array.from(merged.values()).sort((a, b) => new Date(b.timestamp || 0) - new Date(a.timestamp || 0)).slice(0, MEMORY_MESSAGES_PER_CHAT));
+    memoryMessages.delete(fromKey);
+  }
+  const oldChat = chatDirectory.get(fromKey);
+  if (oldChat) {
+    const current = chatDirectory.get(toKey) || {};
+    chatDirectory.set(toKey, { ...oldChat, ...current, jid: phoneJidValue, name: current.name || oldChat.name });
+    chatDirectory.delete(fromKey);
+  }
+  if (useDb()) {
+    db.reassignMessagesJid(clientId, stationId, lidJid, phoneJidValue)
+      .catch((err) => console.error('[sessions] falha ao consolidar conversa LID:', err.message));
+  }
+}
+
+function rememberLidMappings(clientId, stationId, mappings = []) {
+  for (const mapping of mappings) {
+    if (!mapping) continue;
+    rememberLidPair(clientId, stationId, mapping.lid, mapping.pn || mapping.phoneNumber || mapping.phone);
+  }
+}
+
+function rememberContacts(clientId, stationId, contacts = []) {
+  for (const contact of contacts) {
+    if (!contact?.id) continue;
+    const jid = jidNormalizedUser(contact.id);
+    const picture = typeof contact.imgUrl === 'string' && /^https?:\/\//i.test(contact.imgUrl)
+      ? contact.imgUrl
+      : null;
+    const pictureChanged = contact.imgUrl === 'changed' || contact.imgUrl === 'removed' || contact.imgUrl === null;
+    const name = cleanContactName(contact.name || contact.notify || contact.verifiedName, phoneJid(jid));
+    const saved = contactDirectory.get(contactKey(clientId, stationId, jid)) || {};
+    const record = { ...saved, jid, name: name || saved.name || null, picture: picture || (pictureChanged ? null : saved.picture || null) };
+    contactDirectory.set(contactKey(clientId, stationId, jid), record);
+
+    const phone = phoneJid(jid)
+      ? jid
+      : (contact.phoneNumber || contact.pnJid || lidToPhone.get(contactKey(clientId, stationId, jid)) || '');
+    const lid = contact.lid || contact.lidJid || (jid.endsWith('@lid') ? jid : phoneToLid.get(contactKey(clientId, stationId, jid)) || '');
+    if (lid && phone) rememberLidPair(clientId, stationId, lid, phone);
+    const mappedPhone = phone;
+    if (jid.endsWith('@lid') && mappedPhone) rememberLidPair(clientId, stationId, jid, mappedPhone);
+
+    const lidJid = String(lid || '').includes('@') ? jidNormalizedUser(lid) : lid ? `${String(lid).replace(/\D/g, '')}@lid` : '';
+    const phoneValue = mappedPhone && (String(mappedPhone).includes('@') ? jidNormalizedUser(mappedPhone) : `${String(mappedPhone).replace(/\D/g, '')}@s.whatsapp.net`);
+    if (lidJid && lidJid.endsWith('@lid')) {
+      contactDirectory.set(contactKey(clientId, stationId, lidJid), { ...record, jid: lidJid });
+    }
+    if (phoneValue && phoneJid(phoneValue)) {
+      contactDirectory.set(contactKey(clientId, stationId, phoneValue), { ...record, jid: phoneValue });
+    }
+    profileCache.delete(contactKey(clientId, stationId, jid));
+    if (lidJid) profileCache.delete(contactKey(clientId, stationId, lidJid));
+    if (phoneValue && phoneJid(phoneValue)) profileCache.delete(contactKey(clientId, stationId, phoneValue));
+  }
+}
+
+function unwrapMessage(message) {
+  let current = message;
+  for (let i = 0; i < 6; i += 1) {
+    const next = current?.ephemeralMessage?.message
+      || current?.viewOnceMessage?.message
+      || current?.viewOnceMessageV2?.message
+      || current?.viewOnceMessageV2Extension?.message
+      || current?.documentWithCaptionMessage?.message
+      || current?.editedMessage?.message
+      || current?.deviceSentMessage?.message;
+    if (!next) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Extrai um texto legível de qualquer mensagem, cobrindo mídia. Assim o chat no
+ * painel mostra algo coerente para imagem, áudio, vídeo, documento etc.
+ */
+function extractText(message) {
+  message = unwrapMessage(message);
+  if (!message) return null;
+  if (message.reactionMessage) return `[Reação] ${message.reactionMessage.text || ''}`.trim();
+  if (message.conversation) return message.conversation;
+  if (message.extendedTextMessage?.text) return message.extendedTextMessage.text;
+  const caption = message.imageMessage?.caption || message.videoMessage?.caption;
+  if (caption) return caption;
+  if (message.imageMessage) return '[Imagem]';
+  if (message.videoMessage) return '[Vídeo]';
+  if (message.audioMessage) return message.audioMessage.ptt ? '[Mensagem de voz]' : '[Áudio]';
+  if (message.stickerMessage) return '[Figurinha]';
+  if (message.documentMessage) {
+    return message.documentMessage.fileName ? `[Documento] ${message.documentMessage.fileName}` : '[Documento]';
+  }
+  if (message.locationMessage) return '[Localização]';
+  if (message.contactMessage) return '[Contato]';
+  if (message.buttonsResponseMessage) return message.buttonsResponseMessage.selectedDisplayText || '[Resposta]';
+  if (message.listResponseMessage) return message.listResponseMessage.title || '[Resposta de lista]';
+  if (message.interactiveResponseMessage) return '[Resposta interativa]';
+  if (message.pollCreationMessage || message.pollCreationMessageV2 || message.pollCreationMessageV3) return '[Enquete]';
+  if (message.pollUpdateMessage) return '[Voto em enquete]';
+  if (message.callLogMesssage || message.callLogMessage) return '[Ligação]';
+  if (message.protocolMessage || message.senderKeyDistributionMessage) return null;
+  return null;
+}
 
 function emit(key, eventName, payload) {
   const fns = listeners.get(key);
@@ -87,6 +315,7 @@ function sessionInfo(key) {
     qrDataUrl: s.qrDataUrl || null,
     pairingCode: s.pairingCode || null,
     connectedAt: s.connectedAt || null,
+    historySync: s.historySync || null,
     attempts: s.retryCount || 0
   };
 }
@@ -111,7 +340,9 @@ function rememberStation(clientId, stationId, agent) {
 function memorySaveMessage(event) {
   const key = `${event.clientId}::${event.stationId}::${event.remoteJid}`;
   const list = memoryMessages.get(key) || [];
-  list.unshift(event);
+  if (list.some((item) => item.id === event.id)) return;
+  const index = list.findIndex((other) => other.timestamp < event.timestamp || (other.timestamp === event.timestamp && other.id < event.id));
+  list.splice(index < 0 ? list.length : index, 0, event);
   if (list.length > MEMORY_MESSAGES_PER_CHAT) list.length = MEMORY_MESSAGES_PER_CHAT;
   memoryMessages.set(key, list);
 }
@@ -122,11 +353,15 @@ function memoryChats(clientId, stationId, limit) {
   for (const [key, list] of memoryMessages) {
     if (!key.startsWith(prefix) || !list.length) continue;
     const last = list[0];
+    // Nome: usa o pushName mais recente disponível na conversa.
+    let name = null;
+    for (const m of list) { if (m.contactName) { name = m.contactName; break; } }
     chats.push({
       jid: key.slice(prefix.length),
       lastMessage: last.text,
+      lastMessageId: last.id,
       lastDirection: last.direction,
-      contactName: last.contactName || null,
+      contactName: name,
       lastMessageAt: last.timestamp
     });
   }
@@ -135,36 +370,127 @@ function memoryChats(clientId, stationId, limit) {
     .slice(0, limit);
 }
 
-/** Persiste uma mensagem: sempre em memória e, quando há banco, também nele. */
-function persistMessage(event) {
-  // Cópia enxuta (sem o objeto bruto do Baileys) para o histórico.
-  const clean = {
-    id: event.id,
-    clientId: event.clientId,
-    stationId: event.stationId,
-    direction: event.direction,
-    remoteJid: event.remoteJid,
-    contact: event.contact,
-    contactName: event.contactName || null,
-    text: event.text,
-    messageType: event.messageType,
-    timestamp: event.timestamp
-  };
-  memorySaveMessage(clean);
-  if (useDb()) {
-    db.saveMessage({
-      clientId: clean.clientId,
-      stationId: clean.stationId,
-      jid: clean.remoteJid,
-      messageId: clean.id,
-      direction: clean.direction,
-      sender: clean.direction === 'inbound' ? clean.contact : null,
-      contactName: clean.contactName,
-      text: clean.text,
-      messageType: clean.messageType,
-      timestamp: clean.timestamp
-    }).catch((err) => console.error('[sessions] falha ao salvar mensagem:', err.message));
+/** Persiste primeiro e só então libera mensagens para o desktop sincronizar. */
+async function persistMessages(events) {
+  const fresh = [];
+  for (const event of events) {
+    if (!event?.id || !event.remoteJid) continue;
+    const dedupeKey = `${event.clientId}::${event.stationId}::${event.id}`;
+    if (messageSeen.has(dedupeKey) || messagePending.has(dedupeKey)) continue;
+    messagePending.add(dedupeKey);
+    fresh.push({
+      dedupeKey,
+      id: event.id,
+      clientId: event.clientId,
+      stationId: event.stationId,
+      direction: event.direction,
+      remoteJid: event.remoteJid,
+      contact: event.contact || null,
+      contactName: event.contactName || null,
+      text: event.text || '',
+      messageType: event.messageType || 'conversation',
+      key: event.key || null,
+      messageTimestamp: event.messageTimestamp ?? null,
+      isGroup: Boolean(event.isGroup),
+      timestamp: event.timestamp || new Date().toISOString()
+    });
   }
+  if (!fresh.length) return [];
+
+  let insertedIds = null;
+  let databaseFailed = false;
+  if (useDb()) {
+    const rows = fresh.map((msg) => ({
+        clientId: msg.clientId,
+        stationId: msg.stationId,
+        jid: msg.remoteJid,
+        messageId: msg.id,
+        direction: msg.direction,
+        sender: msg.direction === 'inbound' ? msg.contact : null,
+        contactName: msg.contactName,
+        text: msg.text,
+        messageType: msg.messageType,
+        key: msg.key,
+        messageTimestamp: msg.messageTimestamp,
+        timestamp: msg.timestamp
+    }));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        insertedIds = new Set(await db.saveMessages(rows));
+        break;
+      } catch (err) {
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 250));
+        else {
+          databaseFailed = true;
+          console.error('[sessions] mensagens mantidas em memória após falha de gravação:', err.code || err.name);
+        }
+      }
+    }
+  }
+
+  const accepted = insertedIds
+    ? fresh.filter((msg) => insertedIds.has(msg.id))
+    : fresh;
+  for (const msg of fresh) {
+    messagePending.delete(msg.dedupeKey);
+    if (!databaseFailed) messageSeen.add(msg.dedupeKey);
+    delete msg.dedupeKey;
+    if (messageSeen.size > MESSAGE_SEEN_LIMIT) messageSeen.delete(messageSeen.values().next().value);
+  }
+  for (const msg of accepted) memorySaveMessage(msg);
+  return accepted;
+}
+
+async function persistMessage(event) {
+  return (await persistMessages([event])).length > 0;
+}
+
+function messageFromBaileys(msg, clientId, stationId, agent) {
+  const key = msg?.key || {};
+  const jid = key.remoteJid;
+  if (!msg?.key?.id || !jid || !msg.message || isJidBroadcast(jid)) return null;
+  const alternateRemote = key.remoteJidAlt || (!key.fromMe ? key.senderPn : null);
+  if (String(jid).endsWith('@lid') && alternateRemote) rememberLidPair(clientId, stationId, jid, alternateRemote);
+  const participant = key.participant || '';
+  const alternateParticipant = key.participantAlt || key.participantPn || '';
+  if (!key.fromMe && participant.endsWith('@lid') && alternateParticipant) rememberLidPair(clientId, stationId, participant, alternateParticipant);
+  const text = extractText(msg.message);
+  if (text === null) return null;
+  const senderJid = participant || jid;
+  const senderPhone = phoneJid(normalizePhoneJid((key.fromMe ? alternateRemote : alternateParticipant || key.senderPn || alternateRemote) || senderJid))
+    || phoneJid(lidToPhone.get(contactKey(clientId, stationId, senderJid)) || '');
+  const contact = senderPhone || phoneJid(lidToPhone.get(contactKey(clientId, stationId, jid)) || '') || phoneJid(senderJid) || null;
+  const mappedJid = lidToPhone.get(contactKey(clientId, stationId, jid)) || normalizePhoneJid(alternateRemote) || jid;
+  const remoteJid = jid.endsWith('@g.us') ? jidNormalizedUser(jid) : jidNormalizedUser(mappedJid);
+  const directory = contactDirectory.get(contactKey(clientId, stationId, jid))
+    || contactDirectory.get(contactKey(clientId, stationId, mappedJid))
+    || contactDirectory.get(contactKey(clientId, stationId, remoteJid));
+  const timestamp = msg.messageTimestamp
+    ? new Date(Number(msg.messageTimestamp) * 1000).toISOString()
+    : new Date().toISOString();
+  return {
+    id: msg.key.id,
+    clientId,
+    stationId,
+    agent,
+    direction: key.fromMe ? 'outbound' : 'inbound',
+    remoteJid,
+    key: {
+      remoteJid: jid,
+      id: key.id,
+      fromMe: Boolean(key.fromMe),
+      ...(participant ? { participant } : {})
+    },
+    messageTimestamp: msg.messageTimestamp?.toNumber?.() ?? msg.messageTimestamp ?? null,
+    isGroup: jid.endsWith('@g.us'),
+    contact,
+    contactName: jid.endsWith('@g.us')
+      ? (chatDirectory.get(contactKey(clientId, stationId, jid))?.name || null)
+      : (cleanContactName(directory?.name, contact) || (!key.fromMe && cleanContactName(msg.pushName, contact)) || null),
+    text,
+    messageType: Object.keys(unwrapMessage(msg.message) || {})[0] || 'conversation',
+    timestamp
+  };
 }
 
 /** Conversas de uma estação (mais recentes primeiro). */
@@ -173,26 +499,289 @@ async function getChats(clientId, stationId, limit = 100) {
   const sid = sanitizeId(stationId, 'stationId');
   if (useDb()) {
     try {
-      return await db.listChats(cid, sid, limit);
+      const stored = await db.listChats(cid, sid, limit);
+      const merged = new Map(stored.map((chat) => [chat.jid, chat]));
+      for (const chat of memoryChats(cid, sid, limit)) {
+        const current = merged.get(chat.jid);
+        if (!current || new Date(chat.lastMessageAt || 0) > new Date(current.lastMessageAt || 0)) {
+          merged.set(chat.jid, { ...current, ...chat, contactName: chat.contactName || current?.contactName });
+        } else if (!current.contactName && chat.contactName) {
+          merged.set(chat.jid, { ...current, contactName: chat.contactName });
+        }
+      }
+      for (const [key, meta] of chatDirectory) {
+        if (!key.startsWith(`${cid}::${sid}::`)) continue;
+        const current = merged.get(meta.jid) || { jid: meta.jid };
+        merged.set(meta.jid, publicChat(cid, sid, meta.jid, current));
+      }
+      return Array.from(merged.values()).map((chat) => publicChat(cid, sid, chat.jid, chat))
+        .sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0))
+        .slice(0, limit);
     } catch (err) {
       console.error('[sessions] listChats (banco):', err.message);
     }
   }
-  return memoryChats(cid, sid, limit);
+  const merged = new Map(memoryChats(cid, sid, limit).map((chat) => [chat.jid, chat]));
+  for (const [key, meta] of chatDirectory) {
+    if (key.startsWith(`${cid}::${sid}::`)) merged.set(meta.jid, publicChat(cid, sid, meta.jid, merged.get(meta.jid) || {}));
+  }
+  return Array.from(merged.values()).map((chat) => publicChat(cid, sid, chat.jid, chat))
+    .sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0))
+    .slice(0, limit);
+}
+
+/** Contatos sincronizados pela sessão, incluindo JIDs sem nome salvo. */
+function getContacts(clientId, stationId, limit = 2000) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  const prefix = `${cid}::${sid}::`;
+  const byIdentity = new Map();
+  for (const [key, contact] of contactDirectory) {
+    if (!key.startsWith(prefix)) continue;
+    const jid = contact.jid || key.slice(prefix.length);
+    const server = jid.split('@')[1] || '';
+    if (['broadcast', 'newsletter', 'status'].includes(server)) continue;
+    const mapped = lidToPhone.get(contactKey(cid, sid, jid)) || jid;
+    const number = phoneJid(mapped) || phoneNumberValue(contact.phoneNumber) || null;
+    const identity = number || jid;
+    const previous = byIdentity.get(identity) || {};
+    const canonicalJid = number ? `${number}@s.whatsapp.net` : jid;
+    byIdentity.set(identity, {
+      jid: canonicalJid,
+      name: contact.name || previous.name || null,
+      number: number || previous.number || null,
+      picture: contact.picture || previous.picture || null,
+      isContact: true
+    });
+  }
+  return Array.from(byIdentity.values()).slice(0, Math.max(1, Math.min(5000, Number(limit) || 2000)));
 }
 
 /** Histórico de mensagens de uma conversa (mais recentes primeiro). */
-async function getMessages(clientId, stationId, jid, limit = 100) {
+async function getMessages(clientId, stationId, jid, limit = 100, before = null, beforeId = null) {
   const cid = sanitizeId(clientId, 'clientId');
   const sid = sanitizeId(stationId, 'stationId');
+  jid = lidToPhone.get(contactKey(cid, sid, jidNormalizedUser(jid))) || jidNormalizedUser(jid);
   if (useDb()) {
     try {
-      return await db.listMessages(cid, sid, jid, limit);
+      const stored = await db.listMessages(cid, sid, jid, limit, before, beforeId);
+      const cursorTime = before ? new Date(before).getTime() : null;
+      const memory = (memoryMessages.get(`${cid}::${sid}::${jid}`) || []).filter((message) => {
+        if (!before) return true;
+        const timestamp = new Date(message.timestamp).getTime();
+        return timestamp < cursorTime
+          || (timestamp === cursorTime && message.id < String(beforeId || ''));
+      });
+      const merged = new Map(stored.map((message) => [message.id, message]));
+      for (const message of memory) {
+        if (!merged.has(message.id)) merged.set(message.id, message);
+      }
+      return Array.from(merged.values())
+        .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp) || b.id.localeCompare(a.id))
+        .slice(0, limit);
     } catch (err) {
       console.error('[sessions] listMessages (banco):', err.message);
     }
   }
-  return (memoryMessages.get(`${cid}::${sid}::${jid}`) || []).slice(0, limit);
+  return (memoryMessages.get(`${cid}::${sid}::${jid}`) || [])
+    .filter((message) => !before
+      || new Date(message.timestamp) < new Date(before)
+      || (new Date(message.timestamp).getTime() === new Date(before).getTime()
+        && message.id < String(beforeId || '')))
+    .sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp) || b.id.localeCompare(a.id))
+    .slice(0, limit);
+}
+
+async function requestOlderHistory(clientId, stationId, jid, oldest = {}) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  const key = sessionKey(cid, sid);
+  const session = sessions.get(key);
+  const messageKey = oldest.key;
+  const normalizedJid = jidNormalizedUser(jid);
+  if (!session || session.status !== 'connected') throw new Error('Estação não conectada.');
+  const keyJid = jidNormalizedUser(messageKey?.remoteJid || '');
+  const canonical = (id) => lidToPhone.get(contactKey(cid, sid, id)) || id;
+  if (!messageKey?.id || !keyJid || canonical(keyJid) !== canonical(normalizedJid)) {
+    throw new Error('A mensagem mais antiga não tem uma chave válida para pedir o histórico.');
+  }
+  const timestamp = Number(oldest.messageTimestamp);
+  if (!Number.isFinite(timestamp)) throw new Error('Não foi possível identificar a data da mensagem mais antiga.');
+  const safeKey = {
+    remoteJid: messageKey.remoteJid,
+    id: String(messageKey.id),
+    fromMe: Boolean(messageKey.fromMe),
+    ...(messageKey.participant ? { participant: messageKey.participant } : {})
+  };
+  const requestId = await session.socket.fetchMessageHistory(Math.max(1, Math.min(50, Number(oldest.count) || 50)), safeKey, timestamp);
+  return { ok: true, requestId };
+}
+
+async function modifyChat(clientId, stationId, jid, action, value) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  const session = sessions.get(sessionKey(cid, sid));
+  const normalizedJid = jidNormalizedUser(jid);
+  if (!session || session.status !== 'connected') throw new Error('Estação não conectada.');
+  if (!normalizedJid || !['@g.us', '@s.whatsapp.net', '@lid'].some((suffix) => normalizedJid.endsWith(suffix))) {
+    throw new Error('Conversa inválida.');
+  }
+
+  const latest = (await getMessages(cid, sid, normalizedJid, 1))[0];
+  const lastMessages = latest?.key
+    ? [{ key: latest.key, messageTimestamp: latest.messageTimestamp ?? Number(new Date(latest.timestamp).getTime()) }]
+    : [];
+  if (['archive', 'unarchive', 'unread', 'read'].includes(action) && !lastMessages.length) {
+    throw new Error('A sincronização ainda não trouxe a chave da mensagem mais recente desta conversa.');
+  }
+
+  const stateKey = contactKey(cid, sid, normalizedJid);
+  const previous = chatDirectory.get(stateKey) || { jid: normalizedJid, isGroup: normalizedJid.endsWith('@g.us') };
+  if (action === 'archive' || action === 'unarchive') {
+    await session.socket.chatModify({ archive: action === 'archive', lastMessages }, normalizedJid);
+    previous.archived = action === 'archive';
+  } else if (action === 'mute') {
+    const duration = Number(value);
+    if (![8 * 60 * 60 * 1000, 7 * 24 * 60 * 60 * 1000].includes(duration)) throw new Error('Duração de silêncio inválida.');
+    await session.socket.chatModify({ mute: duration }, normalizedJid);
+    previous.muteEndTime = Date.now() + duration;
+  } else if (action === 'unmute') {
+    await session.socket.chatModify({ mute: null }, normalizedJid);
+    previous.muteEndTime = null;
+  } else if (action === 'unread') {
+    await session.socket.chatModify({ markRead: false, lastMessages }, normalizedJid);
+    previous.unreadCount = Math.max(1, previous.unreadCount || 0);
+  } else if (action === 'read') {
+    await session.socket.readMessages([lastMessages[0].key]);
+    previous.unreadCount = 0;
+  } else {
+    throw new Error('Ação de conversa inválida.');
+  }
+  chatDirectory.set(stateKey, previous);
+  const chat = publicChat(cid, sid, normalizedJid, previous);
+  emit(sessionKey(cid, sid), 'chat_state', { chats: [chat] });
+  return { ok: true, chat };
+}
+
+/**
+ * Perfil do contato para exibição no chat: número, nome e foto.
+ * A foto vem do WhatsApp (com cache de 1h); o nome vem do último pushName
+ * conhecido (memória ou banco).
+ */
+async function getProfile(clientId, stationId, jid, { force = false } = {}) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  const key = sessionKey(cid, sid);
+  let mappedJid = lidToPhone.get(contactKey(cid, sid, jid)) || jid;
+  const s = sessions.get(key);
+  if (jid.endsWith('@g.us')) {
+    const directoryKey = contactKey(cid, sid, jid);
+    let group = chatDirectory.get(directoryKey) || { jid, isGroup: true };
+    let picture = force ? null : (profileCache.get(`${key}::${jid}`)?.picture || null);
+    if (s?.status === 'connected') {
+      try {
+        const metadata = await s.socket.groupMetadata(jid);
+        group = { ...group, name: metadata.subject || group.name, participants: metadata.participants?.length || group.participants || 0 };
+        chatDirectory.set(directoryKey, group);
+      } catch (_) {}
+      try { picture = await s.socket.profilePictureUrl(jid, 'image') || picture; } catch (_) {}
+    }
+    profileCache.set(`${key}::${jid}`, { picture, at: Date.now() });
+    return { jid, number: null, name: group.name || null, picture, isGroup: true, participants: group.participants || 0 };
+  }
+  if (mappedJid === jid && jid.endsWith('@lid')) {
+    try {
+      const pn = await s?.socket?.signalRepository?.lidMapping?.getPNForLID?.(jid);
+      const normalizedPn = normalizePhoneJid(pn);
+      if (normalizedPn) {
+        mappedJid = normalizedPn;
+        rememberLidPair(cid, sid, jid, mappedJid);
+      }
+    } catch (_) {}
+  }
+  const directContact = contactDirectory.get(contactKey(cid, sid, jid)) || {};
+  const phoneContact = contactDirectory.get(contactKey(cid, sid, mappedJid)) || {};
+  const storedContact = {
+    ...directContact,
+    ...phoneContact,
+    name: phoneContact.name || directContact.name || null,
+    picture: phoneContact.picture || directContact.picture || null
+  };
+  const number = phoneJid(mappedJid);
+
+  let name = storedContact?.name || null;
+  for (const m of memoryMessages.get(`${cid}::${sid}::${jid}`) || []) {
+    if (!name && m.contactName) { name = m.contactName; break; }
+  }
+  if (!name && useDb()) {
+    try {
+      for (const r of await db.listMessages(cid, sid, jid, 30)) {
+        if (r.contactName) { name = r.contactName; break; }
+      }
+    } catch (_) {}
+  }
+
+  const cacheKey = `${key}::${jid}`;
+  const cached = force ? null : profileCache.get(cacheKey);
+  let picture;
+  const cacheTtl = cached?.picture ? PROFILE_TTL_MS : PROFILE_MISS_TTL_MS;
+  if (cached && Date.now() - cached.at < cacheTtl) {
+    picture = cached.picture;
+  } else {
+    picture = force ? null : (storedContact?.picture || null);
+    if (!picture && s && s.status === 'connected') {
+      const candidates = Array.from(new Set([mappedJid, jid].filter(Boolean)));
+      for (const candidate of candidates) {
+        try {
+          picture = await s.socket.profilePictureUrl(candidate, 'image');
+          if (picture) break;
+        } catch (_) {}
+      }
+    }
+    profileCache.set(cacheKey, { picture, at: Date.now() });
+  }
+
+  return { jid, number, name: cleanContactName(name, number), picture, isGroup: false };
+}
+
+/**
+ * Remove do servidor (memória + banco online) as mensagens já salvas no banco
+ * local do desktop, liberando espaço. Aceita { ids }, { jid } ou { all }.
+ */
+async function purgeMessages(clientId, stationId, opts = {}) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  let removed = 0;
+
+  if (opts.all) {
+    const prefix = `${cid}::${sid}::`;
+    for (const key of Array.from(memoryMessages.keys())) {
+      if (key.startsWith(prefix)) {
+        removed += (memoryMessages.get(key) || []).length;
+        memoryMessages.delete(key);
+      }
+    }
+  } else if (opts.jid) {
+    const key = `${cid}::${sid}::${opts.jid}`;
+    removed += (memoryMessages.get(key) || []).length;
+    memoryMessages.delete(key);
+  } else if (Array.isArray(opts.ids) && opts.ids.length) {
+    const set = new Set(opts.ids);
+    const prefix = `${cid}::${sid}::`;
+    for (const [key, list] of memoryMessages) {
+      if (!key.startsWith(prefix)) continue;
+      memoryMessages.set(key, list.filter((m) => {
+        if (set.has(m.id)) { removed += 1; return false; }
+        return true;
+      }));
+    }
+  }
+
+  if (useDb()) {
+    try { removed += await db.deleteMessages(cid, sid, opts); }
+    catch (err) { console.error('[sessions] purge (banco):', err.message); }
+  }
+  return removed;
 }
 
 /** Lista funcionários/estações do cliente: ativos + registrados em memória/banco. */
@@ -278,7 +867,9 @@ async function startSession(clientId, stationId, agent, options = {}) {
     },
     printQRInTerminal: false,
     generateHighQualityLinkPreview: false,
-    browser: ['Império Digital', 'Chrome', '124.0']
+    browser: Browsers.macOS('Desktop'),
+    syncFullHistory: true,
+    emitOwnEvents: true
   });
 
   const session = {
@@ -291,6 +882,7 @@ async function startSession(clientId, stationId, agent, options = {}) {
     qrDataUrl: null,
     pairingCode: null,
     connectedAt: null,
+    historySync: existing?.historySync || { state: 'waiting', processed: 0, total: null },
     retryCount: carriedAttempts,
     timer: null
   };
@@ -326,17 +918,22 @@ async function startSession(clientId, stationId, agent, options = {}) {
       try {
         const jid = jidNormalizedUser(sock.user.id);
         const profilePic = await sock.profilePictureUrl(jid, 'image').catch(() => null);
+        const phone = phoneNumberValue(sock.user?.phoneNumber)
+          || phoneNumberValue(sock.user?.pn)
+          || phoneJid(sock.user?.id) || null;
         session.profile = {
           jid,
           name: sock.user.name || agent,
-          phone: jid.split('@')[0],
+          phone,
           picture: profilePic
         };
       } catch (_) {
         session.profile = {
           jid: sock.user?.id,
           name: sock.user?.name || agent,
-          phone: sock.user?.id?.split(':')[0] || sock.user?.id?.split('@')[0],
+          phone: phoneNumberValue(sock.user?.phoneNumber)
+            || phoneNumberValue(sock.user?.pn)
+            || phoneJid(sock.user?.id) || null,
           picture: null
         };
       }
@@ -389,41 +986,135 @@ async function startSession(clientId, stationId, agent, options = {}) {
     }, 2500);
   }
 
-  // --- Mensagens recebidas ---
-  sock.ev.on('messages.upsert', ({ messages: msgs, type }) => {
-    if (type !== 'notify') return;
-    for (const msg of msgs) {
-      if (!msg.message) continue;
-      if (isJidBroadcast(msg.key.remoteJid)) continue;
-      if (msg.key.fromMe) continue;
+  function publicContact(contact) {
+    const jid = jidNormalizedUser(contact.id);
+    const mappedJid = lidToPhone.get(contactKey(cid, sid, jid)) || jid;
+    const direct = contactDirectory.get(contactKey(cid, sid, jid)) || {};
+    const byPhone = contactDirectory.get(contactKey(cid, sid, mappedJid)) || {};
+    const saved = { ...direct, ...byPhone, picture: byPhone.picture || direct.picture || null };
+    const number = phoneJid(mappedJid);
+    return {
+      jid,
+      name: cleanContactName(saved.name || contact.name || contact.notify || contact.verifiedName, number),
+      number,
+      picture: saved.picture || null
+    };
+  }
 
-      const text =
-        msg.message.conversation ||
-        msg.message.extendedTextMessage?.text ||
-        msg.message.imageMessage?.caption ||
-        msg.message.videoMessage?.caption ||
-        null;
+  // --- Contatos e endereços LID/número ---
+  sock.ev.on('contacts.upsert', (contacts) => {
+    rememberContacts(cid, sid, contacts);
+    emit(key, 'contacts', { contacts: contacts.map(publicContact) });
+  });
+  sock.ev.on('contacts.update', (updates) => {
+    const merged = updates.map((update) => {
+      const jid = update.id ? jidNormalizedUser(update.id) : '';
+      const previous = contactDirectory.get(contactKey(cid, sid, jid)) || {};
+      return { ...previous, ...update, id: jid };
+    }).filter((contact) => contact.id);
+    rememberContacts(cid, sid, merged);
+    emit(key, 'contacts', { contacts: merged.map(publicContact) });
+  });
+  sock.ev.on('chats.upsert', (chats) => {
+    rememberChats(cid, sid, chats);
+    emit(key, 'chat_state', { chats: chats.map((chat) => publicChat(cid, sid, jidNormalizedUser(chat.id), chat)) });
+  });
+  sock.ev.on('chats.update', (updates) => {
+    rememberChats(cid, sid, updates);
+    emit(key, 'chat_state', { chats: updates.filter((chat) => chat.id).map((chat) => publicChat(cid, sid, jidNormalizedUser(chat.id), chat)) });
+  });
+  sock.ev.on('chats.delete', (jids) => {
+    const removed = (jids || []).map((jid) => jidNormalizedUser(typeof jid === 'string' ? jid : jid?.id)).filter(Boolean);
+    for (const jid of removed) chatDirectory.delete(contactKey(cid, sid, jid));
+    emit(key, 'chat_state', { deleted: removed });
+  });
+  sock.ev.on('groups.upsert', (groups) => {
+    const chats = groups.map((group) => ({ ...group, id: group.id, subject: group.subject }));
+    rememberChats(cid, sid, chats);
+    emit(key, 'chat_state', { chats: chats.map((chat) => publicChat(cid, sid, jidNormalizedUser(chat.id), chat)) });
+  });
+  sock.ev.on('groups.update', (updates) => {
+    const chats = updates.map((group) => ({ ...group, id: group.id, subject: group.subject }));
+    rememberChats(cid, sid, chats);
+    emit(key, 'chat_state', { chats: chats.map((chat) => publicChat(cid, sid, jidNormalizedUser(chat.id), chat)) });
+  });
+  sock.ev.on('lid-mapping.update', (mapping) => {
+    rememberLidMappings(cid, sid, [mapping]);
+    const lid = mapping?.lid;
+    const phone = mapping?.pn || mapping?.phoneNumber;
+    if (lid && phone) emit(key, 'contacts', { contacts: [{ jid: jidNormalizedUser(lid), number: phoneJid(phone) }] });
+  });
+  sock.ev.on('chats.phoneNumberShare', ({ lid, jid }) => {
+    rememberLidPair(cid, sid, lid, jid);
+    profileCache.delete(contactKey(cid, sid, lid));
+    emit(key, 'contacts', { contacts: [{ jid: lid, number: phoneJid(jid) }] });
+  });
 
-      const event = {
-        id: msg.key.id,
-        clientId: cid,
-        stationId: sid,
-        agent,
-        direction: 'inbound',
-        remoteJid: msg.key.remoteJid,
-        contact: msg.key.remoteJid.split('@')[0],
-        contactName: msg.pushName || null,
-        text,
-        messageType: Object.keys(msg.message)[0],
-        timestamp: msg.messageTimestamp
-          ? new Date(Number(msg.messageTimestamp) * 1000).toISOString()
-          : new Date().toISOString(),
-        raw: msg
+  // --- Histórico completo recebido do WhatsApp ---
+  sock.ev.on('messaging-history.set', async ({ messages: msgs = [], contacts = [], chats = [], lidPnMappings = [], isLatest, progress, syncType }) => {
+    rememberContacts(cid, sid, contacts);
+    rememberLidMappings(cid, sid, lidPnMappings);
+    rememberChats(cid, sid, chats);
+    if (contacts.length) emit(key, 'contacts', { contacts: contacts.map(publicContact) });
+
+    const continuingSync = session.historySync?.state === 'syncing';
+    session.historySync = {
+      stationId: sid,
+      state: 'syncing',
+      startedAt: continuingSync ? session.historySync.startedAt : new Date().toISOString(),
+      processed: continuingSync ? session.historySync.processed : 0,
+      total: null,
+      progress: Number.isFinite(progress) ? progress : null,
+      syncType: syncType ?? null
+    };
+    emit(key, 'history_status', session.historySync);
+
+    const historyChats = chats.filter((chat) => chat.id).map((chat) => ({
+      jid: lidToPhone.get(contactKey(cid, sid, jidNormalizedUser(chat.id))) || jidNormalizedUser(chat.id),
+      contactName: chat.subject || chat.name || contactDirectory.get(contactKey(cid, sid, jidNormalizedUser(chat.id)))?.name || null,
+      isGroup: String(chat.id).endsWith('@g.us'),
+      archived: Boolean(chat.archived),
+      unreadCount: Number(chat.unreadCount) || 0,
+      muteEndTime: chat.muteEndTime || null,
+      lastMessage: '',
+      lastMessageAt: chat.conversationTimestamp
+        ? new Date(Number(chat.conversationTimestamp) * 1000).toISOString()
+        : null
+    }));
+    for (let i = 0; i < historyChats.length; i += 100) {
+      emit(key, 'history_chats', { chats: historyChats.slice(i, i + 100) });
+    }
+
+    const normalized = msgs.map((msg) => messageFromBaileys(msg, cid, sid, agent)).filter(Boolean);
+    for (let i = 0; i < normalized.length; i += 100) {
+      const batch = normalized.slice(i, i + 100);
+      const accepted = await persistMessages(batch);
+      session.historySync.processed += batch.length;
+      if (accepted.length) emit(key, 'history_batch', { messages: accepted });
+      emit(key, 'history_status', {
+        ...session.historySync,
+        progress: Number.isFinite(progress) ? progress : null
+      });
+    }
+
+    if (isLatest) {
+      session.historySync = {
+        ...session.historySync,
+        state: 'complete',
+        completedAt: new Date().toISOString(),
+        progress: 100
       };
+      emit(key, 'history_complete', session.historySync);
+    }
+  });
 
-      persistMessage(event);
+  // --- Mensagens novas, recebidas ou enviadas por outros dispositivos ---
+  sock.ev.on('messages.upsert', async ({ messages: msgs = [] }) => {
+    const normalized = msgs.map((msg) => messageFromBaileys(msg, cid, sid, agent)).filter(Boolean);
+    const accepted = await persistMessages(normalized);
+    for (const event of accepted) {
       emit(key, 'message', event);
-      emit(key, 'message:inbound', event);
+      emit(key, event.direction === 'outbound' ? 'message:outbound' : 'message:inbound', event);
     }
   });
 
@@ -484,6 +1175,27 @@ async function logoutSession(clientId, stationId) {
   return true;
 }
 
+async function resolveRecipient(socket, value) {
+  const raw = String(value || '').trim();
+  if (!raw) throw new Error('Informe um número ou uma conversa válida.');
+
+  if (raw.endsWith('@g.us') || raw.endsWith('@lid')) return jidNormalizedUser(raw);
+  const isPhoneJid = raw.endsWith('@s.whatsapp.net') || raw.endsWith('@c.us');
+  const digits = isPhoneJid ? phoneJid(raw) : raw.replace(/\D/g, '');
+  if (digits.length < 8 || digits.length > 15) {
+    throw new Error('Número inválido. Use o DDI e o número, por exemplo 5511999999999.');
+  }
+
+  // Conversas e contatos já possuem JID validado pelo WhatsApp. Pular a
+  // consulta onWhatsApp reduz a latência e evita falhas de rede no envio diário.
+  if (isPhoneJid) return jidNormalizedUser(raw);
+
+  const matches = await socket.onWhatsApp(digits);
+  const match = matches?.find((item) => item.exists);
+  if (!match?.jid) throw new Error('Esse número não foi encontrado no WhatsApp.');
+  return jidNormalizedUser(match.jid);
+}
+
 /** Envia uma mensagem de texto em nome de uma sessão. */
 async function sendText(clientId, stationId, to, text) {
   const cid = sanitizeId(clientId, 'clientId');
@@ -491,24 +1203,48 @@ async function sendText(clientId, stationId, to, text) {
   const key = sessionKey(cid, sid);
   const s = sessions.get(key);
   if (!s || s.status !== 'connected') throw new Error('Estação não conectada.');
-  const jid = to.includes('@') ? to : `${String(to).replace(/\D/g, '')}@s.whatsapp.net`;
+  const jid = await resolveRecipient(s.socket, to);
   const sent = await s.socket.sendMessage(jid, { text });
+  if (sent.key?.remoteJid?.endsWith('@lid') && sent.key?.remoteJidAlt) {
+    rememberLidPair(cid, sid, sent.key.remoteJid, sent.key.remoteJidAlt);
+  }
+  // Mantém o nome do contato já conhecido (a mensagem enviada não traz pushName).
+  const sentJid = sent.key?.remoteJid || jid;
+  const alternateJid = sent.key?.remoteJidAlt || '';
+  const remoteJid = sentJid.endsWith('@g.us')
+    ? jidNormalizedUser(sentJid)
+    : jidNormalizedUser(lidToPhone.get(contactKey(cid, sid, sentJid)) || normalizePhoneJid(alternateJid) || sentJid);
+  const directory = contactDirectory.get(contactKey(cid, sid, sentJid))
+    || contactDirectory.get(contactKey(cid, sid, remoteJid));
+  const contactName = cleanContactName(directory?.name, phoneJid(remoteJid)) || null;
+  const timestamp = sent.messageTimestamp
+    ? new Date(Number(sent.messageTimestamp?.toNumber?.() ?? sent.messageTimestamp) * 1000).toISOString()
+    : new Date().toISOString();
   const event = {
     id: sent.key.id,
     clientId: cid,
     stationId: sid,
     agent: s.agent,
     direction: 'outbound',
-    remoteJid: jid,
-    contact: String(to).replace(/\D/g, ''),
-    contactName: null,
+    remoteJid,
+    key: sent.key ? {
+      remoteJid: sentJid,
+      id: sent.key.id,
+      fromMe: true,
+      ...(sent.key.participant ? { participant: jidNormalizedUser(sent.key.participant) } : {})
+    } : null,
+    messageTimestamp: sent.messageTimestamp?.toNumber?.() ?? sent.messageTimestamp ?? null,
+    isGroup: remoteJid.endsWith('@g.us'),
+    contact: phoneJid(remoteJid),
+    contactName,
     text,
     messageType: 'conversation',
-    timestamp: new Date().toISOString()
+    timestamp
   };
-  persistMessage(event);
-  emit(key, 'message', event);
-  emit(key, 'message:outbound', event);
+  if (await persistMessage(event)) {
+    emit(key, 'message', event);
+    emit(key, 'message:outbound', event);
+  }
   return event;
 }
 
@@ -608,7 +1344,13 @@ module.exports = {
   allSessions,
   listStations,
   getChats,
+  getContacts,
   getMessages,
+  requestOlderHistory,
+  modifyChat,
+  getProfile,
+  purgeMessages,
+  resolveRecipient,
   subscribe,
   restoreAllSessions,
   saveSessionMeta,

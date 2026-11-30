@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS ${MESSAGES_TABLE} (
   contact_name  TEXT,
   text          TEXT,
   message_type  TEXT,
+  message_key   TEXT,
+  message_timestamp BIGINT,
   timestamp     TIMESTAMPTZ,
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (client_id, station_id, message_id)
@@ -117,6 +119,9 @@ CREATE TABLE IF NOT EXISTS ${MESSAGES_TABLE} (
 
 CREATE INDEX IF NOT EXISTS ${MESSAGES_TABLE}_chat_idx
   ON ${MESSAGES_TABLE} (client_id, station_id, jid, timestamp DESC);
+
+ALTER TABLE ${MESSAGES_TABLE} ADD COLUMN IF NOT EXISTS message_key TEXT;
+ALTER TABLE ${MESSAGES_TABLE} ADD COLUMN IF NOT EXISTS message_timestamp BIGINT;
 `;
 
 /**
@@ -304,55 +309,112 @@ async function deleteSession(clientId, stationId) {
 
 // ── histórico de mensagens / lista de conversas ──────────────────────────────
 
-/** Grava uma mensagem (inbound/outbound). Idempotente por (client, station, id). */
+/** Grava mensagens em lote, idempotente por (cliente, estação, id). */
+async function saveMessages(messages) {
+  const inserted = [];
+  for (let offset = 0; offset < messages.length; offset += 400) {
+    const batch = messages.slice(offset, offset + 400);
+    if (!batch.length) continue;
+    const { clientId, stationId } = batch[0];
+    const payload = batch.map((msg) => ({
+      jid: msg.jid,
+      message_id: msg.messageId,
+      direction: msg.direction,
+      sender: msg.sender ?? null,
+      contact_name: msg.contactName ?? null,
+      text: msg.text ?? null,
+      message_type: msg.messageType ?? null,
+      message_key: msg.key ? JSON.stringify(msg.key) : null,
+      message_timestamp: msg.messageTimestamp == null ? null : Number(msg.messageTimestamp),
+      ts: msg.timestamp ?? null
+    }));
+    const { rows } = await query(
+      `INSERT INTO ${MESSAGES_TABLE} AS stored
+         (client_id, station_id, jid, message_id, direction, sender, contact_name, text, message_type, message_key, message_timestamp, timestamp)
+       SELECT $2, $3, item.jid, item.message_id, item.direction, item.sender,
+              item.contact_name, item.text, item.message_type, item.message_key, item.message_timestamp, COALESCE(item.ts, now())
+         FROM jsonb_to_recordset($1::jsonb) AS item(
+           jid text, message_id text, direction text, sender text,
+           contact_name text, text text, message_type text, message_key text,
+           message_timestamp bigint, ts timestamptz
+         )
+       ON CONFLICT (client_id, station_id, message_id) DO UPDATE SET
+         jid = CASE
+           WHEN stored.jid LIKE '%@lid' AND EXCLUDED.jid LIKE '%@s.whatsapp.net' THEN EXCLUDED.jid
+           ELSE stored.jid
+         END,
+         contact_name = COALESCE(stored.contact_name, EXCLUDED.contact_name),
+         message_key = COALESCE(stored.message_key, EXCLUDED.message_key),
+         message_timestamp = COALESCE(stored.message_timestamp, EXCLUDED.message_timestamp)
+       WHERE (stored.message_key IS NULL AND EXCLUDED.message_key IS NOT NULL)
+          OR (stored.contact_name IS NULL AND EXCLUDED.contact_name IS NOT NULL)
+          OR (stored.message_timestamp IS NULL AND EXCLUDED.message_timestamp IS NOT NULL)
+          OR (stored.jid LIKE '%@lid' AND EXCLUDED.jid LIKE '%@s.whatsapp.net')
+       RETURNING message_id`,
+      [JSON.stringify(payload), clientId, stationId]
+    );
+    inserted.push(...rows.map((row) => row.message_id));
+  }
+  return inserted;
+}
+
+/** Compatibilidade para chamadas que persistem uma única mensagem. */
 async function saveMessage(msg) {
-  const {
-    clientId, stationId, jid, messageId, direction,
-    sender, contactName, text, messageType, timestamp
-  } = msg;
-  await query(
-    `INSERT INTO ${MESSAGES_TABLE}
-       (client_id, station_id, jid, message_id, direction, sender, contact_name, text, message_type, timestamp)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-     ON CONFLICT (client_id, station_id, message_id) DO NOTHING`,
-    [
-      clientId, stationId, jid, messageId, direction,
-      sender ?? null, contactName ?? null, text ?? null, messageType ?? null,
-      timestamp ? new Date(timestamp) : new Date()
-    ]
+  return (await saveMessages([msg])).length > 0;
+}
+
+/** Reassocia histórico salvo sob LID à conversa telefônica já resolvida. */
+async function reassignMessagesJid(clientId, stationId, fromJid, toJid) {
+  if (!fromJid || !toJid || fromJid === toJid) return 0;
+  const result = await query(
+    `UPDATE ${MESSAGES_TABLE} SET jid = $4
+      WHERE client_id = $1 AND station_id = $2 AND jid = $3`,
+    [clientId, stationId, fromJid, toJid]
   );
+  return result.rowCount || 0;
 }
 
 /** Lista as conversas de uma estação (última mensagem por jid), mais recentes primeiro. */
 async function listChats(clientId, stationId, limit = 100) {
+  // Agrega por jid: última mensagem/direção/horário e o nome de contato mais
+  // recente não nulo (a mensagem enviada por nós não traz nome, então pegamos
+  // o último nome recebido para não perder o rótulo da conversa).
   const { rows } = await query(
-    `SELECT DISTINCT ON (jid) jid, direction, contact_name, text, timestamp
+    `SELECT jid,
+            (array_agg(text ORDER BY timestamp DESC, message_id DESC))[1]      AS last_message,
+            (array_agg(direction ORDER BY timestamp DESC, message_id DESC))[1] AS last_direction,
+            (array_agg(message_id ORDER BY timestamp DESC, message_id DESC))[1] AS last_message_id,
+            (array_agg(contact_name ORDER BY timestamp DESC, message_id DESC)
+               FILTER (WHERE contact_name IS NOT NULL))[1]        AS contact_name,
+            max(timestamp)                                        AS last_message_at
        FROM ${MESSAGES_TABLE}
       WHERE client_id = $1 AND station_id = $2
-      ORDER BY jid, timestamp DESC`,
-    [clientId, stationId]
+      GROUP BY jid
+      ORDER BY max(timestamp) DESC
+      LIMIT $3`,
+    [clientId, stationId, limit]
   );
-  return rows
-    .map((r) => ({
-      jid: r.jid,
-      lastMessage: r.text,
-      lastDirection: r.direction,
-      contactName: r.contact_name,
-      lastMessageAt: r.timestamp
-    }))
-    .sort((a, b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0))
-    .slice(0, limit);
+  return rows.map((r) => ({
+    jid: r.jid,
+    lastMessage: r.last_message,
+    lastMessageId: r.last_message_id,
+    lastDirection: r.last_direction,
+    contactName: r.contact_name,
+    lastMessageAt: r.last_message_at
+  }));
 }
 
 /** Histórico de uma conversa, mais recentes primeiro. */
-async function listMessages(clientId, stationId, jid, limit = 100) {
+async function listMessages(clientId, stationId, jid, limit = 100, before = null, beforeId = null) {
   const { rows } = await query(
-    `SELECT message_id, direction, jid, sender, contact_name, text, message_type, timestamp
+    `SELECT message_id, direction, jid, sender, contact_name, text, message_type, message_key, message_timestamp, timestamp
        FROM ${MESSAGES_TABLE}
       WHERE client_id = $1 AND station_id = $2 AND jid = $3
-      ORDER BY timestamp DESC
-      LIMIT $4`,
-    [clientId, stationId, jid, limit]
+        AND ($4::timestamptz IS NULL OR timestamp < $4::timestamptz
+             OR (timestamp = $4::timestamptz AND message_id < COALESCE($5, '')))
+      ORDER BY timestamp DESC, message_id DESC
+      LIMIT $6`,
+    [clientId, stationId, jid, before, beforeId, limit]
   );
   return rows.map((r) => ({
     id: r.message_id,
@@ -360,14 +422,46 @@ async function listMessages(clientId, stationId, jid, limit = 100) {
     remoteJid: r.jid,
     contact: r.sender,
     contactName: r.contact_name,
+    key: (() => { try { return JSON.parse(r.message_key || 'null'); } catch (_) { return null; } })(),
+    messageTimestamp: r.message_timestamp == null ? null : Number(r.message_timestamp),
     text: r.text,
     messageType: r.message_type,
     timestamp: r.timestamp
   }));
 }
 
-// ── estações (funcionários) registradas ──────────────────────────────────────
+/**
+ * Remove mensagens já sincronizadas no banco local do desktop, liberando espaço
+ * do Postgres. Aceita `ids` (lista de message_id), `jid` (toda a conversa) ou
+ * `all` (tudo da estação). Retorna quantas linhas foram removidas.
+ */
+async function deleteMessages(clientId, stationId, { ids, jid, all } = {}) {
+  if (all) {
+    const r = await query(
+      `DELETE FROM ${MESSAGES_TABLE} WHERE client_id = $1 AND station_id = $2`,
+      [clientId, stationId]
+    );
+    return r.rowCount;
+  }
+  if (jid) {
+    const r = await query(
+      `DELETE FROM ${MESSAGES_TABLE} WHERE client_id = $1 AND station_id = $2 AND jid = $3`,
+      [clientId, stationId, jid]
+    );
+    return r.rowCount;
+  }
+  if (Array.isArray(ids) && ids.length) {
+    const r = await query(
+      `DELETE FROM ${MESSAGES_TABLE}
+        WHERE client_id = $1 AND station_id = $2 AND message_id = ANY($3::text[])`,
+      [clientId, stationId, ids]
+    );
+    return r.rowCount;
+  }
+  return 0;
+}
 
+// ── estações (funcionários) registradas ──────────────────────────────────────
 /** Lista todas as estações do cliente (mesmo as ainda não conectadas). */
 async function listStations(clientId) {
   const { rows } = await query(
@@ -404,8 +498,11 @@ module.exports = {
   listStoredSessions,
   deleteSession,
   saveMessage,
+  saveMessages,
+  reassignMessagesJid,
   listChats,
   listMessages,
+  deleteMessages,
   listStations,
   closePool
 };

@@ -6,6 +6,7 @@
   "private": true,
   "engines": { "node": ">=22" },
   "scripts": {
+    "postinstall": "node scripts/patch-libsignal-logging.js",
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "test": "node --test"
