@@ -5,17 +5,24 @@ services:
     plan: free
     buildCommand: npm install
     startCommand: node src/server.js
-    healthCheckPath: /api/health
+    # O health check aponta para a rota pública /health (sem necessidade de segredo).
+    healthCheckPath: /health
     envVars:
-      - key: PORT
-        value: 10000
+      # Node.js 22 LTS (também fixado em .node-version).
+      - key: NODE_VERSION
+        value: 22.11.0
+      # Render injeta a PORT automaticamente; o servidor escuta em 0.0.0.0.
       - key: BAILEYS_SERVER_SECRET
         generateValue: true
       - key: APP_BASE_URL
         value: https://imperiodigitalfarm.vercel.app
+      # No free tier não há disco persistente: /tmp é temporário e a durabilidade
+      # das sessões fica a cargo do PostgreSQL (DATABASE_URL).
       - key: SESSIONS_DIR
-        value: /var/data/sessions
-    disk:
-      name: sessions-data
-      mountPath: /var/data
-      sizeGB: 1
+        value: /tmp/sessions
+      - key: BAILEYS_MAX_RECONNECT
+        value: 5
+      # Defina manualmente no painel (Settings → Environment) com a string de
+      # conexão do Supabase/PostgreSQL. sync: false evita sobrescrevê-la.
+      - key: DATABASE_URL
+        sync: false

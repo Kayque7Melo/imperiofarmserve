@@ -1,17 +1,20 @@
 {
   "name": "imperio-digital-baileys-server",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Servidor de sessões WhatsApp via Baileys para Império Digital Farm",
   "main": "src/server.js",
-  "engines": { "node": ">=20" },
+  "private": true,
+  "engines": { "node": ">=22" },
   "scripts": {
     "start": "node src/server.js",
-    "dev": "node --watch src/server.js"
+    "dev": "node --watch src/server.js",
+    "test": "node --test"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.18",
+    "@whiskeysockets/baileys": "^6.7.24",
     "express": "^4.19.2",
-    "qrcode": "^1.5.4",
-    "pino": "^9.3.2"
+    "pg": "^8.13.1",
+    "pino": "^9.3.2",
+    "qrcode": "^1.5.4"
   }
 }

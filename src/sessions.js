@@ -1,9 +1,19 @@
 /**
- * SessionManager — gerencia sessões independentes do Baileys por funcionário.
+ * SessionManager — gerencia sessões independentes do Baileys por cliente/estação.
  *
- * Cada sessão é identificada por um stationId (ex: "mesa-ana").
- * O estado de autenticação fica gravado em disco na pasta ./sessions/<stationId>/.
- * Eventos em tempo real são propagados via callbacks registrados externamente.
+ * Modelo de dados:
+ *   Cada sessão é identificada por (clientId, stationId). O clientId isola
+ *   completamente os dados de clientes diferentes (multi-tenant).
+ *
+ * Persistência:
+ *   - Com DATABASE_URL configurada, credenciais e chaves ficam no PostgreSQL
+ *     (durabilidade real, sobrevive a reinícios/deploys — essencial no Render).
+ *   - Sem banco, usa o diretório de arquivos resolvido (com fallback para
+ *     /tmp/sessions), útil apenas em desenvolvimento.
+ *
+ * Reconexão:
+ *   Reconecta automaticamente com backoff exponencial até BAILEYS_MAX_RECONNECT
+ *   tentativas (padrão 5). Ao esgotar, marca a sessão como "failed".
  */
 
 const {
@@ -20,82 +30,98 @@ const path = require('path');
 const fs = require('fs');
 const pino = require('pino');
 
-const SESSIONS_DIR = path.resolve(process.env.SESSIONS_DIR || path.join(__dirname, '..', 'sessions'));
+const { sanitizeId, sessionKey, parseSessionKey, maxReconnectAttempts, resolveSessionsDir } = require('./util');
+const db = require('./db');
+
+// Diretório de sessões (resolvido uma única vez, com fallback para /tmp).
+const SESSIONS_DIR = resolveSessionsDir();
+const CLIENTS_DIR = path.join(SESSIONS_DIR, 'clients');
 
 function ensureDir(p) {
   if (!fs.existsSync(p)) fs.mkdirSync(p, { recursive: true });
 }
-ensureDir(SESSIONS_DIR);
 
-// Map: stationId → { socket, state, eventListeners: Set<fn>, status, profile, qrDataUrl, pairingCode }
+function useDb() {
+  return db.dbEnabled() && db.dbStatus().ready;
+}
+
+// Map: sessionKey → sessão
 const sessions = new Map();
-
-// Map: stationId → Set<fn(eventName, payload)>
+// Map: sessionKey → Set<fn(eventName, payload)>
 const listeners = new Map();
 
-function emit(stationId, eventName, payload) {
-  const fns = listeners.get(stationId);
+function emit(key, eventName, payload) {
+  const fns = listeners.get(key);
   if (fns) for (const fn of fns) fn(eventName, payload);
-  // Also emit to '*' wildcard listeners
   const wildcardFns = listeners.get('*');
-  if (wildcardFns) for (const fn of wildcardFns) fn(eventName, { stationId, ...payload });
+  if (wildcardFns) for (const fn of wildcardFns) fn(eventName, { ...payload, sessionKey: key });
 }
 
-/**
- * Subscribe to events for a specific station (or '*' for all stations).
- * Returns an unsubscribe function.
- */
-function subscribe(stationId, fn) {
-  if (!listeners.has(stationId)) listeners.set(stationId, new Set());
-  listeners.get(stationId).add(fn);
-  return () => listeners.get(stationId)?.delete(fn);
+function subscribe(clientId, stationId, fn) {
+  const key = sessionKey(clientId, stationId);
+  if (!listeners.has(key)) listeners.set(key, new Set());
+  listeners.get(key).add(fn);
+  return () => listeners.get(key)?.delete(fn);
 }
 
-/**
- * Returns current session info without the socket object.
- */
-function sessionInfo(stationId) {
-  const s = sessions.get(stationId);
+function authDirFor(clientId, stationId) {
+  return path.join(CLIENTS_DIR, clientId, stationId);
+}
+
+function sessionInfo(key) {
+  const s = sessions.get(key);
   if (!s) return null;
   return {
-    stationId,
+    clientId: s.clientId,
+    stationId: s.stationId,
     agent: s.agent,
     status: s.status,
     profile: s.profile || null,
     qrDataUrl: s.qrDataUrl || null,
     pairingCode: s.pairingCode || null,
-    connectedAt: s.connectedAt || null
+    connectedAt: s.connectedAt || null,
+    attempts: s.retryCount || 0
   };
 }
 
-function allSessions() {
-  return Array.from(sessions.keys()).map(sessionInfo);
+function allSessions(clientId) {
+  const infos = [];
+  for (const [key, s] of sessions.entries()) {
+    if (clientId && s.clientId !== clientId) continue;
+    infos.push(sessionInfo(key));
+  }
+  return infos;
 }
 
 /**
- * Start or restore a WhatsApp session for a station.
- * @param {string} stationId  - unique key (e.g. "mesa-ana")
- * @param {string} agent      - human-readable employee name
- * @param {object} options    - { phoneNumber? } for pairing-code flow
+ * Inicia ou restaura a sessão de um par (clientId, stationId).
  */
-async function startSession(stationId, agent, options = {}) {
-  // If already running and connected, do nothing
-  const existing = sessions.get(stationId);
-  if (existing && (existing.status === 'connected' || existing.status === 'connecting')) {
-    return sessionInfo(stationId);
-  }
+async function startSession(clientId, stationId, agent, options = {}) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  const key = sessionKey(cid, sid);
 
-  // Close previous socket if any
+  const existing = sessions.get(key);
+  if (existing && (existing.status === 'connected' || existing.status === 'connecting')) {
+    return sessionInfo(key);
+  }
+  if (existing?.timer) clearTimeout(existing.timer);
   if (existing?.socket) {
     try { existing.socket.end(undefined); } catch (_) {}
   }
+  const carriedAttempts = existing?.retryCount || 0;
 
-  const authDir = path.join(SESSIONS_DIR, stationId);
+  const authDir = authDirFor(cid, sid);
   ensureDir(authDir);
 
-  const { state, saveCreds } = await useMultiFileAuthState(authDir);
-  const { version } = await fetchLatestBaileysVersion();
+  let state; let saveCreds;
+  if (useDb()) {
+    ({ state, saveCreds } = await db.usePostgresAuthState(cid, sid));
+  } else {
+    ({ state, saveCreds } = await useMultiFileAuthState(authDir));
+  }
 
+  const { version } = await fetchLatestBaileysVersion();
   const logger = pino({ level: 'silent' });
 
   const sock = makeWASocket({
@@ -112,30 +138,37 @@ async function startSession(stationId, agent, options = {}) {
 
   const session = {
     socket: sock,
+    clientId: cid,
+    stationId: sid,
     agent,
     status: 'connecting',
     profile: null,
     qrDataUrl: null,
     pairingCode: null,
-    connectedAt: null
+    connectedAt: null,
+    retryCount: carriedAttempts,
+    timer: null
   };
-  sessions.set(stationId, session);
-  emit(stationId, 'status', { status: 'connecting' });
+  sessions.set(key, session);
+  emit(key, 'status', { status: 'connecting', clientId: cid, stationId: sid });
 
-  // --- Credential persistence ---
-  sock.ev.on('creds.update', saveCreds);
+  // --- Persistência das credenciais ---
+  sock.ev.on('creds.update', async () => {
+    try { await saveCreds(); } catch (err) {
+      console.error(`[sessions] falha ao salvar credenciais (${key}):`, err.message);
+    }
+  });
 
-  // --- QR Code ---
+  // --- Ciclo de conexão ---
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-      // Generate QR as data URL
       const QRCode = require('qrcode');
       const dataUrl = await QRCode.toDataURL(qr, { width: 280, margin: 2 });
       session.qrDataUrl = dataUrl;
       session.pairingCode = null;
-      emit(stationId, 'qr', { qrDataUrl: dataUrl });
+      emit(key, 'qr', { qrDataUrl: dataUrl });
     }
 
     if (connection === 'open') {
@@ -143,11 +176,10 @@ async function startSession(stationId, agent, options = {}) {
       session.qrDataUrl = null;
       session.pairingCode = null;
       session.connectedAt = new Date().toISOString();
+      session.retryCount = 0;
 
-      // Load profile info
       try {
         const jid = jidNormalizedUser(sock.user.id);
-        const [result] = await sock.onWhatsApp(jid.replace('@s.whatsapp.net', ''));
         const profilePic = await sock.profilePictureUrl(jid, 'image').catch(() => null);
         session.profile = {
           jid,
@@ -164,52 +196,53 @@ async function startSession(stationId, agent, options = {}) {
         };
       }
 
-      emit(stationId, 'connected', {
-        status: 'connected',
-        profile: session.profile,
-        connectedAt: session.connectedAt
+      if (useDb()) {
+        db.upsertMeta({
+          clientId: cid, stationId: sid, agent, status: 'connected',
+          phone: session.profile.phone, name: session.profile.name,
+          picture: session.profile.picture, connectedAt: session.connectedAt
+        }).catch((err) => console.error('[sessions] upsertMeta:', err.message));
+      }
+
+      emit(key, 'connected', {
+        status: 'connected', profile: session.profile, connectedAt: session.connectedAt
       });
     }
 
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
-
-      session.status = loggedOut ? 'logged_out' : 'disconnected';
       session.qrDataUrl = null;
       session.pairingCode = null;
 
-      emit(stationId, 'disconnected', { status: session.status, reason: statusCode });
-
       if (loggedOut) {
-        // Wipe auth files
+        session.status = 'logged_out';
+        emit(key, 'disconnected', { status: 'logged_out', reason: statusCode });
         try { fs.rmSync(authDir, { recursive: true, force: true }); } catch (_) {}
-        sessions.delete(stationId);
-      } else if (statusCode !== DisconnectReason.connectionClosed) {
-        // Auto-reconnect after 3 seconds (unless cleanly closed)
-        setTimeout(() => {
-          if (sessions.has(stationId) && sessions.get(stationId).status === 'disconnected') {
-            startSession(stationId, agent, {}).catch(() => {});
-          }
-        }, 3000);
+        if (useDb()) db.deleteSession(cid, sid).catch(() => {});
+        sessions.delete(key);
+        return;
       }
+
+      session.status = 'disconnected';
+      emit(key, 'disconnected', { status: 'disconnected', reason: statusCode });
+      scheduleReconnect(session, statusCode);
     }
   });
 
-  // --- Pairing code request ---
+  // --- Código de pareamento ---
   if (options.phoneNumber && !sock.authState.creds.registered) {
-    // Strip non-digits
     const phone = String(options.phoneNumber).replace(/\D/g, '');
     try {
       const code = await sock.requestPairingCode(phone);
       session.pairingCode = code;
-      emit(stationId, 'pairing_code', { pairingCode: code });
+      emit(key, 'pairing_code', { pairingCode: code });
     } catch (err) {
-      emit(stationId, 'error', { message: err.message });
+      emit(key, 'error', { message: err.message });
     }
   }
 
-  // --- Inbound messages ---
+  // --- Mensagens recebidas ---
   sock.ev.on('messages.upsert', ({ messages: msgs, type }) => {
     if (type !== 'notify') return;
     for (const msg of msgs) {
@@ -226,7 +259,8 @@ async function startSession(stationId, agent, options = {}) {
 
       const event = {
         id: msg.key.id,
-        stationId,
+        clientId: cid,
+        stationId: sid,
         agent,
         direction: 'inbound',
         remoteJid: msg.key.remoteJid,
@@ -239,101 +273,189 @@ async function startSession(stationId, agent, options = {}) {
         raw: msg
       };
 
-      emit(stationId, 'message', event);
-      emit(stationId, 'message:inbound', event);
+      emit(key, 'message', event);
+      emit(key, 'message:inbound', event);
     }
   });
 
-  // --- Read receipts & status updates ---
+  // --- Recibos de leitura / status ---
   sock.ev.on('messages.update', (updates) => {
-    for (const upd of updates) {
-      emit(stationId, 'message:update', { stationId, ...upd });
-    }
+    for (const upd of updates) emit(key, 'message:update', { clientId: cid, stationId: sid, ...upd });
   });
 
-  return sessionInfo(stationId);
+  return sessionInfo(key);
 }
 
 /**
- * Disconnect a station cleanly (logout).
+ * Agenda reconexão automática com backoff exponencial, respeitando o limite
+ * de tentativas definido em BAILEYS_MAX_RECONNECT.
  */
-async function logoutSession(stationId) {
-  const s = sessions.get(stationId);
+function scheduleReconnect(session, statusCode) {
+  const key = sessionKey(session.clientId, session.stationId);
+  const max = maxReconnectAttempts();
+
+  if (session.retryCount >= max) {
+    session.status = 'failed';
+    console.warn(`[sessions] reconexão esgotada para ${key} (${session.retryCount}/${max}).`);
+    emit(key, 'disconnected', { status: 'failed', reason: statusCode, attempts: session.retryCount });
+    return;
+  }
+
+  session.retryCount += 1;
+  const delay = Math.min(30000, 2000 * Math.pow(2, session.retryCount - 1));
+  console.log(`[sessions] reconectando ${key} em ${delay}ms (tentativa ${session.retryCount}/${max}).`);
+  session.timer = setTimeout(() => {
+    if (sessions.has(key) && sessions.get(key).status === 'disconnected') {
+      startSession(session.clientId, session.stationId, session.agent, {}).catch(() => {});
+    }
+  }, delay);
+}
+
+/** Encerra uma sessão (logout) e apaga credenciais persistidas. */
+async function logoutSession(clientId, stationId) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  const key = sessionKey(cid, sid);
+  const s = sessions.get(key);
   if (!s) return false;
+
+  if (s.timer) clearTimeout(s.timer);
   try {
     await s.socket.logout();
   } catch (_) {
-    s.socket.end(undefined);
+    try { s.socket.end(undefined); } catch (_) {}
   }
-  const authDir = path.join(SESSIONS_DIR, stationId);
+
+  const authDir = authDirFor(cid, sid);
   try { fs.rmSync(authDir, { recursive: true, force: true }); } catch (_) {}
-  sessions.delete(stationId);
-  emit(stationId, 'disconnected', { status: 'logged_out' });
+  if (useDb()) { try { await db.deleteSession(cid, sid); } catch (_) {} }
+
+  sessions.delete(key);
+  emit(key, 'disconnected', { status: 'logged_out' });
   return true;
 }
 
-/**
- * Send a text message on behalf of a station.
- */
-async function sendText(stationId, to, text) {
-  const s = sessions.get(stationId);
+/** Envia uma mensagem de texto em nome de uma sessão. */
+async function sendText(clientId, stationId, to, text) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  const key = sessionKey(cid, sid);
+  const s = sessions.get(key);
   if (!s || s.status !== 'connected') throw new Error('Estação não conectada.');
-  const jid = to.includes('@') ? to : `${to.replace(/\D/g, '')}@s.whatsapp.net`;
+  const jid = to.includes('@') ? to : `${String(to).replace(/\D/g, '')}@s.whatsapp.net`;
   const sent = await s.socket.sendMessage(jid, { text });
   const event = {
     id: sent.key.id,
-    stationId,
+    clientId: cid,
+    stationId: sid,
     agent: s.agent,
     direction: 'outbound',
     remoteJid: jid,
-    contact: to.replace(/\D/g, ''),
+    contact: String(to).replace(/\D/g, ''),
     text,
     timestamp: new Date().toISOString()
   };
-  emit(stationId, 'message', event);
-  emit(stationId, 'message:outbound', event);
+  emit(key, 'message', event);
+  emit(key, 'message:outbound', event);
   return event;
 }
 
 /**
- * Restore all persisted sessions on server startup.
+ * Persiste o nome do agente (metadado) para que a restauração automática
+ * mantenha a associação correta mesmo sem a sessão em memória.
  */
-async function restoreAllSessions() {
-  ensureDir(SESSIONS_DIR);
-  let entries;
-  try { entries = fs.readdirSync(SESSIONS_DIR, { withFileTypes: true }); } catch (_) { return; }
-  const dirs = entries.filter(e => e.isDirectory()).map(e => e.name);
-  // Try to read a metadata file (agent name) alongside the creds
-  for (const stationId of dirs) {
-    const metaFile = path.join(SESSIONS_DIR, stationId, '_meta.json');
-    let agent = stationId;
-    try {
-      const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
-      agent = meta.agent || stationId;
-    } catch (_) {}
-    const credsFile = path.join(SESSIONS_DIR, stationId, 'creds.json');
-    if (fs.existsSync(credsFile)) {
-      startSession(stationId, agent).catch(() => {});
-    }
+async function saveSessionMeta(clientId, stationId, agent) {
+  const cid = sanitizeId(clientId, 'clientId');
+  const sid = sanitizeId(stationId, 'stationId');
+  if (useDb()) {
+    await db.upsertMeta({ clientId: cid, stationId: sid, agent });
+    return;
   }
+  const dir = authDirFor(cid, sid);
+  ensureDir(dir);
+  fs.writeFileSync(
+    path.join(dir, '_meta.json'),
+    JSON.stringify({ clientId: cid, stationId: sid, agent, createdAt: new Date().toISOString() })
+  );
 }
 
 /**
- * Persist agent metadata alongside Baileys auth state.
+ * Restaura todas as sessões persistidas ao iniciar o servidor.
+ * Prioriza o banco de dados; recorre ao disco apenas em modo local.
  */
-function saveSessionMeta(stationId, agent) {
-  ensureDir(path.join(SESSIONS_DIR, stationId));
-  const metaFile = path.join(SESSIONS_DIR, stationId, '_meta.json');
-  fs.writeFileSync(metaFile, JSON.stringify({ stationId, agent, createdAt: new Date().toISOString() }));
+async function restoreAllSessions() {
+  ensureDir(SESSIONS_DIR);
+
+  if (useDb()) {
+    let stored = [];
+    try {
+      stored = await db.listStoredSessions();
+    } catch (err) {
+      console.error('[sessions] falha ao listar sessões no banco:', err.message);
+    }
+    console.log(`[sessions] restaurando ${stored.length} sessão(ões) do banco…`);
+    for (const item of stored) {
+      try {
+        await startSession(item.clientId, item.stationId, item.agent || item.stationId, {});
+      } catch (err) {
+        console.error(`[sessions] falha ao restaurar ${item.clientId}/${item.stationId}:`, err.message);
+      }
+    }
+    return stored.length;
+  }
+
+  return restoreFromDisk();
+}
+
+/** Restauração em modo local (sem banco): varre clientes e o layout legado. */
+function restoreFromDisk() {
+  const found = [];
+
+  // Layout multi-tenant: sessions/clients/<clientId>/<stationId>/creds.json
+  try {
+    const clients = fs.existsSync(CLIENTS_DIR)
+      ? fs.readdirSync(CLIENTS_DIR, { withFileTypes: true }).filter((e) => e.isDirectory())
+      : [];
+    for (const c of clients) {
+      const clientPath = path.join(CLIENTS_DIR, c.name);
+      const stations = fs.readdirSync(clientPath, { withFileTypes: true }).filter((e) => e.isDirectory());
+      for (const s of stations) found.push({ clientId: c.name, stationId: s.name });
+    }
+  } catch (_) {}
+
+  // Layout legado: sessions/<stationId>/creds.json  (clientId = default)
+  try {
+    const entries = fs.readdirSync(SESSIONS_DIR, { withFileTypes: true }).filter((e) => e.isDirectory());
+    for (const e of entries) {
+      if (e.name === 'clients') continue;
+      found.push({ clientId: 'default', stationId: e.name });
+    }
+  } catch (_) {}
+
+  let restored = 0;
+  for (const { clientId, stationId } of found) {
+    let agent = stationId;
+    try {
+      const meta = JSON.parse(fs.readFileSync(path.join(authDirFor(clientId, stationId), '_meta.json'), 'utf8'));
+      agent = meta.agent || stationId;
+    } catch (_) {}
+    const credsFile = path.join(authDirFor(clientId, stationId), 'creds.json');
+    if (!fs.existsSync(credsFile)) continue;
+    startSession(clientId, stationId, agent).catch(() => {});
+    restored += 1;
+  }
+  return restored;
 }
 
 module.exports = {
   startSession,
   logoutSession,
   sendText,
-  sessionInfo,
+  sessionInfo: (clientId, stationId) => sessionInfo(sessionKey(sanitizeId(clientId, 'clientId'), sanitizeId(stationId, 'stationId'))),
   allSessions,
   subscribe,
   restoreAllSessions,
-  saveSessionMeta
+  saveSessionMeta,
+  SESSIONS_DIR,
+  _parseSessionKey: parseSessionKey
 };
